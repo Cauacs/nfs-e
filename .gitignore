@@ -1,2 +1,21 @@
 resources/
 .ipynb_checkpoints/
+.venv/
+__pycache__/
+*.egg-info/
+build/
+dist/
+
+# Generated experiment artifacts (rebuild from the source data)
+baseline_test.jsonl
+train_candidates.jsonl
+baseline_results.jsonl
+baseline_split.json
+baseline_summary.json
+runs/
+
+# Local credentials and environment overrides
+.env
+.env.*
+!.env.example
+.kaggle/

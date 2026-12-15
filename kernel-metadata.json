@@ -11,7 +11,8 @@
   "enable_internet": false,
   "keywords": [],
   "dataset_sources": [
-    "erppro/nfs-e-emissor-nacional-nos-5-570-municpios"
+    "erppro/nfs-e-emissor-nacional-nos-5-570-municpios",
+    "causene/nfse-code"
   ],
   "kernel_sources": [],
   "competition_sources": [],
