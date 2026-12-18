@@ -16,7 +16,33 @@ Alternatively, `python -m pip install -e '.[model]'` installs the package and mo
 
 Open `nfs-e-gemmafunction-finetunning.ipynb` with the repository root as its working directory. If the running kernel uses another environment, run `%pip install -e .` in that kernel. Reload the notebook after external edits, then restart the kernel and Run All. Saved outputs were cleared during extraction to avoid displaying stale results.
 
-The notebook uses autoreload for module edits. Re-run the relevant construction cells after changing data, schemas, or model configuration. Autoreload is not a substitute for a clean-kernel run.
+For local module edits, optionally run `%load_ext autoreload` and `%autoreload 2` in a separate cell. Autoreload is intentionally disabled by default because Kaggle's bundled extension can be incompatible with its Python version. Re-run the relevant construction cells after changing data, schemas, or model configuration. Autoreload is not a substitute for a clean-kernel run.
+
+## Run locally in Jupyter
+
+From the repository root, activate the environment so notebook kernels use its Python:
+
+```bash
+source .venv/bin/activate
+jupyter lab nfs-e-gemmafunction-finetunning.ipynb
+```
+
+In Jupyter, select **Kernel → Restart Kernel and Run All Cells** for a clean full run. The full evaluation runs 6,727 examples and can be slow on CPU.
+
+To execute headlessly in a fresh kernel without overwriting the source notebook:
+
+```bash
+source .venv/bin/activate
+mkdir -p runs/local-baseline
+jupyter nbconvert --execute --to notebook \
+  --ExecutePreprocessor.timeout=-1 \
+  --ExecutePreprocessor.kernel_name=python3 \
+  --output baseline-executed.ipynb \
+  --output-dir runs/local-baseline \
+  nfs-e-gemmafunction-finetunning.ipynb
+```
+
+The executed notebook is saved under `runs/local-baseline/`; JSON/JSONL artifacts are written in the source notebook's directory (the repository root). These generated files are ignored by Git. Timeout `-1` allows long-running cells; execution still stops on errors.
 
 ## Modules
 
