@@ -23,10 +23,12 @@ LIST_TEMPLATES = [
 ]
 
 
-def build_examples(df: pd.DataFrame) -> tuple[list[dict], list[dict], dict]:
-    """Return held-out examples, training candidates, and the UF split manifest.
+def build_examples(df: pd.DataFrame) -> tuple[list[dict], list[dict], list[dict], dict]:
+    """Return test, validation, training candidates, and a UF split manifest.
 
-    Does not write files. Never use the held-out examples for training or tuning.
+    The validation set is deterministically selected from non-test UFs. It is
+    for model/checkpoint selection, not a substitute for curated real queries.
+    Does not write files; never train or tune on the held-out test examples.
     """
     states = sorted(df["uf"].dropna().str.strip().str.upper().unique())
     if not states:
@@ -34,10 +36,20 @@ def build_examples(df: pd.DataFrame) -> tuple[list[dict], list[dict], dict]:
     test_states = {uf for uf in states if int(hashlib.sha256(uf.encode()).hexdigest()[:8], 16) % 5 == 0}
     if not test_states:
         test_states = {states[-1]}
+    remaining_states = [uf for uf in states if uf not in test_states]
+    validation_states = {
+        uf for uf in remaining_states
+        if int(hashlib.sha256(f"validation:{uf}".encode()).hexdigest()[:8], 16) % 5 == 0
+    }
+    if len(remaining_states) >= 2:
+        if not validation_states:
+            validation_states = {min(remaining_states, key=lambda uf: hashlib.sha256(f"validation:{uf}".encode()).hexdigest())}
+        if len(validation_states) == len(remaining_states):
+            validation_states.remove(max(validation_states, key=lambda uf: hashlib.sha256(f"validation:{uf}".encode()).hexdigest()))
     lookup = LookupTools(df)
     examples = []
     for uf in states:
-        split = "test" if uf in test_states else "train_candidate"
+        split = "test" if uf in test_states else "validation" if uf in validation_states else "train_candidate"
 
         def add(task, question, function, arguments):
             examples.append({"split": split, "task": task, "question": question,
@@ -55,9 +67,15 @@ def build_examples(df: pd.DataFrame) -> tuple[list[dict], list[dict], dict]:
                 "list_municipalities", {"uf": uf, "emissor_nacional": status})
 
     baseline_test = [e for e in examples if e["split"] == "test"]
+    validation = [e for e in examples if e["split"] == "validation"]
     train_candidates = [e for e in examples if e["split"] == "train_candidate"]
-    manifest = {"states": states, "test_states": sorted(test_states)}
-    return baseline_test, train_candidates, manifest
+    manifest = {
+        "states": states,
+        "test_states": sorted(test_states),
+        "validation_states": sorted(validation_states),
+        "train_candidate_states": sorted(set(states) - test_states - validation_states),
+    }
+    return baseline_test, validation, train_candidates, manifest
 
 
 def write_jsonl(path: str | Path, rows) -> None:

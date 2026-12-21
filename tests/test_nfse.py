@@ -56,12 +56,16 @@ class DataTests(unittest.TestCase):
         })
 
     def test_deterministic_split_and_jsonl(self):
-        test, train, manifest = build_examples(self.df)
-        self.assertEqual((test, train, manifest), build_examples(self.df))
+        test, validation, train, manifest = build_examples(self.df)
+        self.assertEqual((test, validation, train, manifest), build_examples(self.df))
         self.assertTrue(test)
-        self.assertFalse({e['uf'] for e in test} & {e['uf'] for e in train})
-        self.assertEqual(len(test) + len(train), 3 * len(self.df) + 4 * 2)
-        self.assertEqual({e['uf'] for e in test}, set(manifest['test_states']))
+        partitions = [set(e['uf'] for e in rows) for rows in (test, validation, train)]
+        self.assertFalse(partitions[0] & partitions[1])
+        self.assertFalse(partitions[0] & partitions[2])
+        self.assertFalse(partitions[1] & partitions[2])
+        self.assertEqual(len(test) + len(validation) + len(train), 3 * len(self.df) + 4 * 2)
+        self.assertEqual(partitions[0], set(manifest['test_states']))
+        self.assertEqual(partitions[1], set(manifest['validation_states']))
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / 'test.jsonl'
             write_jsonl(path, test)
