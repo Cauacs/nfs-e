@@ -84,8 +84,27 @@ python -m kaggle datasets status causene/nfse-code
 python scripts/kaggle_publish.py push
 ```
 
-Staging goes to ignored `build/kaggle-code/`. Only `src/nfse/*.py`, `pyproject.toml`, `requirements.txt`, and this README enter `nfse-code.zip`. A SHA-256 manifest accompanies each snapshot. Models, local data, generated JSONL files, credentials, and virtualenvs are excluded. This snapshot does not introduce a new source-code license.
+Staging goes to ignored `build/kaggle-code/`. Only `src/nfse/*.py`, `scripts/train_functiongemma.py`, `pyproject.toml`, `requirements.txt`, and this README enter `nfse-code.zip`. The trainer is also staged as a standalone entry point. A SHA-256 manifest accompanies each snapshot. Models, local data, generated JSONL files, credentials, and virtualenvs are excluded. This snapshot does not introduce a new source-code license.
 
 After a code dataset update, update the input to its latest version in the Kaggle editor if the existing session still uses an older attachment, and restart the session to clear cached imports. Published notebook versions retain their associated inputs. The bootstrap prints which code source it selected.
 
-GPU and internet remain disabled in `kernel-metadata.json`. Enable an appropriate accelerator before full evaluation/training. `push` deliberately uses `--no-run` to avoid accidentally starting the full held-out evaluation. To run manually after checking settings, use Kaggle's Run All/Save Version, or `python -m kaggle kernels push -p .`.
+### Initial LoRA fine-tuning
+
+`scripts/train_functiongemma.py` trains a small LoRA adapter from `train_candidates.jsonl` and selects checkpoints using `validation.jsonl` loss. It follows [Google’s FunctionGemma fine-tuning guide](https://ai.google.dev/gemma/docs/functiongemma/finetuning-with-functiongemma) for the developer/user/assistant conversation and tool schema. Unlike the guide’s full-sequence SFT example, this experiment masks the prompt and trains only on the assistant’s tool-call continuation. Run on Kaggle with GPU enabled:
+
+```bash
+python -m pip install -e '.[train]'
+CUDA_VISIBLE_DEVICES=0 python scripts/train_functiongemma.py \\
+  --model-path "$FUNCTIONGEMMA_MODEL_PATH" \\
+  --csv-path "$NFSE_CSV_PATH" \\
+  --train train_candidates.jsonl --validation validation.jsonl \\
+  --output-dir /kaggle/working/nfse-functiongemma-lora
+```
+
+The JSONL files and CSV must be available in the Kaggle working directory or supplied via paths. Set `SMOKE_TEST = True` in the Kaggle notebook (or pass `--smoke-test` to the script) to run one training step and a small validation pass before committing to an epoch. Smoke-test artifacts use a separate output directory in the notebook. This first experiment uses synthetic template examples; validation loss is not a real-world quality score. Evaluate generated tool calls separately, and do not use `baseline_test.jsonl` for training or checkpoint selection.
+
+The notebook defaults to two DistributedDataParallel (DDP) workers when **GPU T4 x2** is selected. Each worker processes its own microbatches and synchronizes gradients instead of gathering full vocabulary logits onto GPU 0. With microbatch size 1, each worker accumulates 8 microbatches, for an effective batch of 16 examples across both GPUs. With `USE_TWO_GPUS = False` or when only one GPU is available, the notebook falls back to one worker with 16 accumulation steps. To launch the two-GPU configuration directly, replace `CUDA_VISIBLE_DEVICES=0 python` in the command above with `python -m torch.distributed.run --standalone --nproc-per-node=2`. GPU is enabled and internet remains disabled in `kernel-metadata.json`. The notebook defaults to one training epoch and skips the slow full baseline evaluation while `RUN_FINE_TUNING` is true. `push` deliberately uses `--no-run`; after pushing, start the version with Kaggle's Run All/Save Version. If `peft` is absent from the Kaggle image, the run will need a Kaggle environment that already provides it because internet is disabled.
+
+### Evaluate a saved adapter
+
+In the notebook’s first code cell, set `RUN_FINE_TUNING = False` and `RUN_ADAPTER_EVALUATION = True`. `ADAPTER_PATH` defaults to `runs/nfse-functiongemma-lora` locally and `/kaggle/working/nfse-functiongemma-lora` on Kaggle. The evaluation writes per-example predictions and exact-match scores to `ADAPTER_EVAL_DIR`. Set `COMPARE_MATCHED_BASE = True` to evaluate with the adapter disabled using the same Portuguese prompt, tokenizer, and held-out examples.

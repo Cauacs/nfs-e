@@ -1,0 +1,229 @@
+#!/usr/bin/env python3
+"""LoRA fine-tuning for FunctionGemma on the NFS-e tool-call JSONL files.
+
+Example (Kaggle GPU):
+  python scripts/train_functiongemma.py \
+    --model-path /kaggle/input/functiongemma/transformers/default/1 \
+    --csv-path /kaggle/input/nfs-e-emissor-nacional-nos-5-570-municpios/...csv \
+    --train train_candidates.jsonl --validation validation.jsonl \
+    --output-dir /kaggle/working/nfse-functiongemma-lora
+"""
+
+import argparse
+import json
+import os
+from pathlib import Path
+import sys
+
+import torch
+from torch.utils.data import Dataset
+
+# This entry point runs in a separate Kaggle subprocess, so it cannot inherit the
+# notebook's sys.path. Support local src/ and the attached code-only ZIP layout.
+SCRIPT_DIR = Path(__file__).resolve().parent
+for root in (SCRIPT_DIR, SCRIPT_DIR.parent):
+    if (root / "src/nfse/__init__.py").is_file():
+        sys.path.insert(0, str(root / "src"))
+        break
+    if (root / "nfse-code.zip").is_file():
+        sys.path.insert(0, f"{root / 'nfse-code.zip'}/src")
+        break
+
+from nfse.inference import PT_BR_PROMPT
+from nfse.resources import load_data
+from nfse.tools import LookupTools
+
+
+def read_jsonl(path: Path) -> list[dict]:
+    with path.open(encoding="utf-8") as stream:
+        rows = [json.loads(line) for line in stream if line.strip()]
+    if not rows:
+        raise ValueError(f"No examples found in {path}")
+    for index, row in enumerate(rows, 1):
+        if not all(key in row for key in ("question", "expected")):
+            raise ValueError(f"{path}:{index}: expected question and expected fields")
+        expected = row["expected"]
+        if set(expected) != {"function", "arguments"}:
+            raise ValueError(f"{path}:{index}: invalid expected tool-call shape")
+    return rows
+
+
+class ToolCallDataset(Dataset):
+    def __init__(self, rows, tokenizer, tools, max_length: int):
+        self.items = []
+        for index, row in enumerate(rows, 1):
+            expected = row["expected"]
+            messages = [
+                {"role": "developer", "content": PT_BR_PROMPT},
+                {"role": "user", "content": row["question"]},
+                {"role": "assistant", "tool_calls": [{"type": "function", "function": {
+                    "name": expected["function"], "arguments": expected["arguments"]
+                }}]},
+            ]
+            # Render the conversation as in Google's FunctionGemma SFT guide.
+            # Keep the separately encoded generation prompt identical to inference,
+            # and split in text rather than comparing version-dependent template outputs.
+            prompt = tokenizer.apply_chat_template(
+                messages[:2], tools=tools, add_generation_prompt=True, tokenize=False,
+            )
+            full_text = tokenizer.apply_chat_template(
+                messages, tools=tools, add_generation_prompt=False, tokenize=False,
+            )
+            target = full_text.removeprefix(prompt)
+            if target == full_text or not target.startswith("<start_function_call>"):
+                raise ValueError(
+                    f"Example {index}: expected the rendered generation prompt followed "
+                    "by <start_function_call>. Check the FunctionGemma chat template."
+                )
+            # The template emits its own BOS. The target starts with a special
+            # token, so encoding it separately preserves the call boundary.
+            prompt_ids = tokenizer(prompt, add_special_tokens=False)["input_ids"]
+            target_ids = tokenizer(target, add_special_tokens=False)["input_ids"]
+            full_ids = prompt_ids + target_ids
+            if len(full_ids) > max_length:
+                raise ValueError(f"Example {index} is longer than --max-length={max_length}")
+            labels = [-100] * len(prompt_ids) + target_ids
+            self.items.append({"input_ids": full_ids, "attention_mask": [1] * len(full_ids), "labels": labels})
+
+    def __len__(self):
+        return len(self.items)
+
+    def __getitem__(self, index):
+        return self.items[index]
+
+
+class ToolCallCollator:
+    def __init__(self, pad_token_id: int):
+        self.pad_token_id = pad_token_id
+
+    def __call__(self, features):
+        size = max(len(item["input_ids"]) for item in features)
+        ids, masks, labels = [], [], []
+        for item in features:
+            pad = size - len(item["input_ids"])
+            ids.append(item["input_ids"] + [self.pad_token_id] * pad)
+            masks.append(item["attention_mask"] + [0] * pad)
+            labels.append(item["labels"] + [-100] * pad)
+        return {
+            "input_ids": torch.tensor(ids, dtype=torch.long),
+            "attention_mask": torch.tensor(masks, dtype=torch.long),
+            "labels": torch.tensor(labels, dtype=torch.long),
+        }
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--model-path", required=True, type=Path)
+    parser.add_argument("--csv-path", required=True, type=Path)
+    parser.add_argument("--train", type=Path, default=Path("train_candidates.jsonl"))
+    parser.add_argument("--validation", type=Path, default=Path("validation.jsonl"))
+    parser.add_argument("--output-dir", type=Path, default=Path("runs/functiongemma-lora"))
+    parser.add_argument("--epochs", type=float, default=2)
+    parser.add_argument("--learning-rate", type=float, default=2e-4)
+    parser.add_argument("--batch-size", type=int, default=1, help="Microbatch size per device.")
+    parser.add_argument("--gradient-accumulation-steps", type=int,
+                        help="Defaults to an effective batch of about 16 examples across all ranks.")
+    parser.add_argument("--max-length", type=int, default=1024)
+    parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument(
+        "--smoke-test", action="store_true",
+        help="Run one tiny CPU/GPU training step to test the training loop; not a real experiment.",
+    )
+    args = parser.parse_args()
+
+    world_size = int(os.environ.get("WORLD_SIZE", "1"))
+    is_main = int(os.environ.get("RANK", "0")) == 0
+    cuda_devices = torch.cuda.device_count()
+
+    if not cuda_devices and not args.smoke_test:
+        raise RuntimeError("Training requires a CUDA GPU; use --smoke-test only for a tiny local code check.")
+
+    if cuda_devices > 1 and world_size == 1:
+        parser.error("Use torchrun for multiple GPUs, or expose one with CUDA_VISIBLE_DEVICES=0.")
+
+    if args.batch_size < 1 or (args.gradient_accumulation_steps is not None and args.gradient_accumulation_steps < 1):
+        parser.error("Batch size and gradient accumulation must be positive.")
+
+    microbatch = args.batch_size * world_size
+    accumulation = args.gradient_accumulation_steps or max(1, (16 + microbatch - 1) // microbatch)
+    local_rank = int(os.environ.get("LOCAL_RANK", "0"))
+
+    if cuda_devices and world_size > 1:
+        torch.cuda.set_device(local_rank)
+
+    gpu_major = torch.cuda.get_device_capability()[0] if cuda_devices else 0
+
+    from peft import LoraConfig, get_peft_model
+    # Kaggle's image may bundle an old optional torchao. This model is loaded in
+    # ordinary precision, so skip PEFT's torchao adapter dispatcher entirely.
+    import peft.tuners.lora.torchao as peft_torchao
+    peft_torchao.is_torchao_available = lambda: False
+
+    import transformers
+    from transformers import AutoModelForCausalLM, AutoTokenizer, Trainer, TrainingArguments, set_seed
+    from transformers.utils import get_json_schema
+
+    set_seed(args.seed)
+    lookup = LookupTools(load_data(args.csv_path))
+    tools = [get_json_schema(fn) for fn in lookup.registry.values()]
+    # Transformers' Mistral regex patch is incompatible with this Gemma tokenizer;
+    # keep the tokenizer.json pre-tokenizer rather than applying that patch.
+    tokenizer = AutoTokenizer.from_pretrained(args.model_path, fix_mistral_regex=False)
+    if is_main:
+        print(f"Transformers {transformers.__version__}; tokenizer: {type(tokenizer).__name__}", flush=True)
+        print(f"Processes: {world_size}; visible CUDA devices: {cuda_devices}; "
+              f"microbatch per device: {args.batch_size}; gradient accumulation: {accumulation}; "
+              f"effective batch: {microbatch * accumulation}", flush=True)
+    train_rows = read_jsonl(args.train)
+    validation_rows = read_jsonl(args.validation)
+    if args.smoke_test:
+        # Exercise one full optimizer update with the configured microbatches.
+        train_rows = train_rows[:microbatch * accumulation]
+        validation_rows = validation_rows[:max(2, microbatch)]
+    train_data = ToolCallDataset(train_rows, tokenizer, tools, args.max_length)
+    validation_data = ToolCallDataset(validation_rows, tokenizer, tools, args.max_length)
+    if is_main:
+        print(f"Training examples: {len(train_data)}; validation examples: {len(validation_data)}", flush=True)
+
+    # Let Trainer/Accelerate place the model and select AMP precision. In
+    # particular, don't load BF16 checkpoint weights directly on a Kaggle T4.
+    model = AutoModelForCausalLM.from_pretrained(args.model_path, dtype=torch.float32)
+    model.config.use_cache = False
+    model = get_peft_model(model, LoraConfig(
+        r=8, lora_alpha=16, lora_dropout=0.05, bias="none", task_type="CAUSAL_LM",
+        target_modules=["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"],
+    ))
+    if is_main:
+        model.print_trainable_parameters()
+
+    training_args = TrainingArguments(
+        output_dir=str(args.output_dir), num_train_epochs=args.epochs,
+        learning_rate=args.learning_rate, per_device_train_batch_size=args.batch_size,
+        per_device_eval_batch_size=args.batch_size,
+        gradient_accumulation_steps=accumulation,
+        eval_strategy="epoch", save_strategy="epoch", load_best_model_at_end=True,
+        metric_for_best_model="eval_loss", greater_is_better=False,
+        logging_steps=1 if args.smoke_test else 25, logging_first_step=True,
+        save_total_limit=2, report_to="none", prediction_loss_only=True,
+        gradient_checkpointing=True, gradient_checkpointing_kwargs={"use_reentrant": False},
+        ddp_find_unused_parameters=False, use_cpu=not cuda_devices, seed=args.seed,
+        max_steps=1 if args.smoke_test else -1,
+        fp16=0 < gpu_major < 8,
+        bf16=gpu_major >= 8,
+    )
+    trainer = Trainer(
+        model=model, args=training_args, train_dataset=train_data,
+        eval_dataset=validation_data,
+        data_collator=ToolCallCollator(tokenizer.pad_token_id),
+    )
+    if trainer.args.world_size != world_size:
+        raise RuntimeError(f"Trainer detected {trainer.args.world_size} processes, expected {world_size}.")
+    trainer.train()
+    trainer.save_model(args.output_dir)
+    if trainer.is_world_process_zero():
+        tokenizer.save_pretrained(args.output_dir)
+        print(f"Best checkpoint saved under {args.output_dir}")
+
+
+if __name__ == "__main__":
+    main()

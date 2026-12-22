@@ -16,6 +16,16 @@ DEVELOPER_PROMPT = (
 )
 
 
+PT_BR_PROMPT = (
+    "Você é um assistente brasileiro que seleciona ferramentas para consultas sobre a NFS-e. "
+    "Responda usando somente a chamada de ferramenta apropriada, sem inventar dados. "
+    "Para uma cidade específica, use get_municipality_info com o município e a UF. "
+    "Para totais ou percentuais de um estado, use get_state_statistics. "
+    "Para pedir uma lista de cidades filtrada pela adesão, use list_municipalities; "
+    "emissor_nacional deve ser 'sim' ou 'nao'. Interprete perguntas em português do Brasil."
+)
+
+
 class FunctionGemma:
     def __init__(self, processor, model, tools: list[dict], prompt: str = DEVELOPER_PROMPT):
         self.processor = processor
@@ -24,7 +34,9 @@ class FunctionGemma:
         self.prompt = prompt
 
     @classmethod
-    def from_pretrained(cls, model_path: str | Path, lookup: LookupTools):
+    def from_pretrained(
+        cls, model_path: str | Path, lookup: LookupTools, *, adapter_path: str | Path | None = None,
+    ):
         model_path = Path(model_path)
         if not model_path.is_dir():
             raise FileNotFoundError(
@@ -33,11 +45,32 @@ class FunctionGemma:
         from transformers import AutoModelForCausalLM, AutoProcessor
         from transformers.utils import get_json_schema
 
-        processor = AutoProcessor.from_pretrained(model_path)
-        model = AutoModelForCausalLM.from_pretrained(model_path, dtype="auto", device_map="auto")
+        # FunctionGemma uses the Gemma tokenizer; Transformers' Mistral regex
+        # compatibility patch is not appropriate for its tokenizer.json.
+        if adapter_path is None:
+            processor = AutoProcessor.from_pretrained(model_path, fix_mistral_regex=False)
+            model = AutoModelForCausalLM.from_pretrained(model_path, dtype="auto", device_map="auto")
+            prompt = DEVELOPER_PROMPT
+        else:
+            adapter_path = Path(adapter_path)
+            if not (adapter_path / "adapter_config.json").is_file():
+                raise FileNotFoundError(f"LoRA adapter not found at {adapter_path}.")
+            import torch
+            from peft import PeftModel
+            from transformers import AutoTokenizer
+
+            processor = AutoTokenizer.from_pretrained(adapter_path, fix_mistral_regex=False)
+            # FunctionGemma fits on a single T4, which supports FP16 but not native BF16.
+            use_cuda = torch.cuda.is_available()
+            model = AutoModelForCausalLM.from_pretrained(
+                model_path, dtype=torch.float16 if use_cuda else torch.float32,
+                device_map={"": 0} if use_cuda else None,
+            )
+            model = PeftModel.from_pretrained(model, adapter_path)
+            prompt = PT_BR_PROMPT
         model.eval()
         tools = [get_json_schema(tool) for tool in lookup.registry.values()]
-        return cls(processor, model, tools)
+        return cls(processor, model, tools, prompt=prompt)
 
     def generate_tool_call(self, question: str) -> str:
         import torch

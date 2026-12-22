@@ -24,17 +24,22 @@ class KagglePublishTests(unittest.TestCase):
             with zipfile.ZipFile(stage / 'nfse-code.zip') as archive:
                 names = archive.namelist()
                 self.assertIn('src/nfse/__init__.py', names)
+                self.assertIn('scripts/train_functiongemma.py', names)
                 self.assertTrue(all(n.startswith('src/nfse/') or n in {
-                    'README.md', 'pyproject.toml', 'requirements.txt'
+                    'README.md', 'pyproject.toml', 'requirements.txt',
+                    'scripts/train_functiongemma.py',
                 } for n in names))
+                self.assertTrue((stage / 'train_functiongemma.py').is_file())
                 manifest = json.loads((stage / 'source-manifest.json').read_text())
                 self.assertEqual(set(names), set(manifest['sha256']))
 
     def test_bootstrap_local_and_both_kaggle_layouts(self):
         notebook = json.loads((ROOT / 'nfs-e-gemmafunction-finetunning.ipynb').read_text())
-        source = ''.join(notebook['cells'][1]['source'])
+        source = next(''.join(cell['source']) for cell in notebook['cells']
+                      if '# Prefer local source' in ''.join(cell['source']))
         bootstrap = '\n'.join(line for line in source.splitlines() if not line.startswith('%'))
         bootstrap = bootstrap.split('from nfse.resources import')[0]
+        bootstrap = 'from pathlib import Path\n' + bootstrap
         bootstrap += '\nimport nfse.parsing\nprint(nfse.parsing.__file__)\n'
         with tempfile.TemporaryDirectory() as directory:
             base = Path(directory)
