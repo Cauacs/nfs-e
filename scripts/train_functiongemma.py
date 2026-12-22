@@ -30,6 +30,7 @@ for root in (SCRIPT_DIR, SCRIPT_DIR.parent):
         break
 
 from nfse.inference import PT_BR_PROMPT
+from nfse.peft_compat import skip_torchao_dispatch
 from nfse.resources import load_data
 from nfse.tools import LookupTools
 
@@ -154,11 +155,6 @@ def main():
     gpu_major = torch.cuda.get_device_capability()[0] if cuda_devices else 0
 
     from peft import LoraConfig, get_peft_model
-    # Kaggle's image may bundle an old optional torchao. This model is loaded in
-    # ordinary precision, so skip PEFT's torchao adapter dispatcher entirely.
-    import peft.tuners.lora.torchao as peft_torchao
-    peft_torchao.is_torchao_available = lambda: False
-
     import transformers
     from transformers import AutoModelForCausalLM, AutoTokenizer, Trainer, TrainingArguments, set_seed
     from transformers.utils import get_json_schema
@@ -189,10 +185,11 @@ def main():
     # particular, don't load BF16 checkpoint weights directly on a Kaggle T4.
     model = AutoModelForCausalLM.from_pretrained(args.model_path, dtype=torch.float32)
     model.config.use_cache = False
-    model = get_peft_model(model, LoraConfig(
-        r=8, lora_alpha=16, lora_dropout=0.05, bias="none", task_type="CAUSAL_LM",
-        target_modules=["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"],
-    ))
+    with skip_torchao_dispatch():
+        model = get_peft_model(model, LoraConfig(
+            r=8, lora_alpha=16, lora_dropout=0.05, bias="none", task_type="CAUSAL_LM",
+            target_modules=["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"],
+        ))
     if is_main:
         model.print_trainable_parameters()
 

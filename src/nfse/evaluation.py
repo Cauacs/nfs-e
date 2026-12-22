@@ -1,7 +1,8 @@
 """Score generated tool calls independently of model loading and file output."""
 
 from collections import defaultdict
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping, Sequence
+from itertools import islice
 
 from .parsing import parse_tool_call
 
@@ -12,27 +13,48 @@ def evaluate(
     registry: Mapping[str, Callable],
 ) -> list[dict]:
     """Evaluate exact call matches and executability (not semantic correctness)."""
+    return evaluate_batched(examples, lambda questions: [generate(questions[0])],
+                            registry, batch_size=1)
+
+
+def evaluate_batched(
+    examples: Iterable[dict],
+    generate_batch: Callable[[list[str]], Sequence[str]],
+    registry: Mapping[str, Callable],
+    *,
+    batch_size: int,
+) -> list[dict]:
+    """Score batches in input order, including the final partial batch."""
+    if batch_size < 1:
+        raise ValueError("batch_size must be positive")
     results = []
-    for example in examples:
-        raw = generate(example["question"])
-        try:
-            predicted = parse_tool_call(raw)
-            parse_error = None
-        except ValueError as error:
-            predicted, parse_error = None, str(error)
-        executable = False
-        if predicted:
-            try:
-                fn = registry.get(predicted["function"])
-                if fn:
-                    fn(**predicted["arguments"])
-                    executable = True
-            except Exception:
-                pass
-        results.append({**example, "raw_output": raw, "predicted": predicted,
-                        "parse_error": parse_error, "exact_match": predicted == example["expected"],
-                        "executable": executable})
+    remaining = iter(examples)
+    while batch := list(islice(remaining, batch_size)):
+        outputs = generate_batch([example["question"] for example in batch])
+        if len(outputs) != len(batch):
+            raise ValueError(f"Expected {len(batch)} generations, received {len(outputs)}")
+        results.extend(_score(example, raw, registry) for example, raw in zip(batch, outputs))
     return results
+
+
+def _score(example: dict, raw: str, registry: Mapping[str, Callable]) -> dict:
+    try:
+        predicted = parse_tool_call(raw)
+        parse_error = None
+    except ValueError as error:
+        predicted, parse_error = None, str(error)
+    executable = False
+    if predicted:
+        try:
+            fn = registry.get(predicted["function"])
+            if fn:
+                fn(**predicted["arguments"])
+                executable = True
+        except Exception:
+            pass
+    return {**example, "raw_output": raw, "predicted": predicted,
+            "parse_error": parse_error, "exact_match": predicted == example["expected"],
+            "executable": executable}
 
 
 def summarize(results: list[dict]) -> dict:

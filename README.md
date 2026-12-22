@@ -107,4 +107,4 @@ The notebook defaults to two DistributedDataParallel (DDP) workers when **GPU T4
 
 ### Evaluate a saved adapter
 
-In the notebook’s first code cell, set `RUN_FINE_TUNING = False` and `RUN_ADAPTER_EVALUATION = True`. `ADAPTER_PATH` defaults to `runs/nfse-functiongemma-lora` locally and `/kaggle/working/nfse-functiongemma-lora` on Kaggle. The evaluation writes per-example predictions and exact-match scores to `ADAPTER_EVAL_DIR`. Set `COMPARE_MATCHED_BASE = True` to evaluate with the adapter disabled using the same Portuguese prompt, tokenizer, and held-out examples.
+In the notebook’s first code cell, set `RUN_FINE_TUNING = False` and `RUN_ADAPTER_EVALUATION = True`. `ADAPTER_PATH` defaults to `runs/nfse-functiongemma-lora` locally and `/kaggle/working/nfse-functiongemma-lora` on Kaggle. Evaluation generates `EVAL_BATCH_SIZE` prompts at a time on one GPU (default: 8; lower it if GPU memory runs out) and writes per-example predictions and exact-match scores to `ADAPTER_EVAL_DIR`. Set `COMPARE_MATCHED_BASE = True` to evaluate with the adapter disabled using the same Portuguese prompt, tokenizer, and held-out examples.

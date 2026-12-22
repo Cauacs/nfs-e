@@ -7,7 +7,7 @@ from unittest.mock import patch
 import pandas as pd
 
 from nfse.datasets import build_examples, write_jsonl
-from nfse.evaluation import evaluate, summarize
+from nfse.evaluation import evaluate, evaluate_batched, summarize
 from nfse.parsing import parse_tool_call
 from nfse.resources import load_data, resolve_paths
 from nfse.tools import LookupTools
@@ -93,6 +93,28 @@ class DataTests(unittest.TestCase):
         self.assertEqual(summary['overall_count'], 6)
         self.assertEqual(summary['overall_exact_match_rate'], 0.1667)
         self.assertEqual(summarize([])['overall_count'], 0)
+
+    def test_batched_evaluation_preserves_order_and_partial_batch(self):
+        examples = [{'question': uf, 'task': 'statistics', 'expected': {
+            'function': 'get_state_statistics', 'arguments': {'uf': uf},
+        }} for uf in ('SP', 'RJ', 'PR')]
+
+        def generate(uf):
+            return f'call:get_state_statistics{{uf:<escape>{uf}<escape>}}'
+
+        batches = []
+
+        def generate_batch(questions):
+            batches.append(questions)
+            return [generate(uf) for uf in questions]
+
+        results = evaluate_batched(iter(examples), generate_batch, self.lookup.registry, batch_size=2)
+        self.assertEqual(batches, [['SP', 'RJ'], ['PR']])
+        self.assertEqual(results, evaluate(examples, generate, self.lookup.registry))
+        with self.assertRaisesRegex(ValueError, 'Expected 2 generations, received 0'):
+            evaluate_batched(examples, lambda _: [], self.lookup.registry, batch_size=2)
+        with self.assertRaisesRegex(ValueError, 'batch_size must be positive'):
+            evaluate_batched(examples, generate_batch, self.lookup.registry, batch_size=0)
 
     def test_resource_overrides(self):
         with patch.dict('os.environ', {'NFSE_CSV_PATH': '~/data.csv', 'FUNCTIONGEMMA_MODEL_PATH': '~/model'}):

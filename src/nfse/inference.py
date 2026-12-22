@@ -1,7 +1,9 @@
 """FunctionGemma loading and generation; heavy dependencies are imported lazily."""
 
+from collections.abc import Sequence
 from pathlib import Path
 
+from .peft_compat import skip_torchao_dispatch
 from .tools import LookupTools
 
 DEVELOPER_PROMPT = (
@@ -66,24 +68,37 @@ class FunctionGemma:
                 model_path, dtype=torch.float16 if use_cuda else torch.float32,
                 device_map={"": 0} if use_cuda else None,
             )
-            model = PeftModel.from_pretrained(model, adapter_path)
+            with skip_torchao_dispatch():
+                model = PeftModel.from_pretrained(model, adapter_path)
             prompt = PT_BR_PROMPT
         model.eval()
         tools = [get_json_schema(tool) for tool in lookup.registry.values()]
         return cls(processor, model, tools, prompt=prompt)
 
     def generate_tool_call(self, question: str) -> str:
+        return self.generate_tool_calls([question])[0]
+
+    def generate_tool_calls(self, questions: Sequence[str]) -> list[str]:
+        """Generate one continuation per question, in the original order."""
+        if not questions:
+            return []
+
         import torch
 
-        messages = [
-            {"role": "developer", "content": self.prompt},
-            {"role": "user", "content": question},
+        conversations = [
+            [
+                {"role": "developer", "content": self.prompt},
+                {"role": "user", "content": question},
+            ]
+            for question in questions
         ]
         inputs = self.processor.apply_chat_template(
-            messages,
+            conversations,
             tools=self.tools,
             add_generation_prompt=True,
             tokenize=True,
+            padding=True,
+            tokenizer_kwargs={"padding_side": "left"},
             return_dict=True,
             return_tensors="pt",
         ).to(self.model.device)
@@ -91,5 +106,10 @@ class FunctionGemma:
             output_ids = self.model.generate(
                 **inputs, max_new_tokens=128, do_sample=False, top_k=None, top_p=None,
             )
-        continuation = output_ids[0, inputs["input_ids"].shape[-1]:]
-        return self.processor.decode(continuation, skip_special_tokens=False)
+        # Generation begins after the full padded prompt width, not after each
+        # row's unpadded token count. Drop extra padding after shorter replies.
+        continuations = output_ids[:, inputs["input_ids"].shape[-1]:].tolist()
+        for ids in continuations:
+            while ids and ids[-1] == self.processor.pad_token_id:
+                ids.pop()
+        return self.processor.batch_decode(continuations, skip_special_tokens=False)
