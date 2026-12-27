@@ -8,6 +8,7 @@ dist/
 
 # Generated experiment artifacts (rebuild from the source data)
 baseline_test.jsonl
+challenge_test.jsonl
 train_candidates.jsonl
 baseline_results.jsonl
 baseline_split.json

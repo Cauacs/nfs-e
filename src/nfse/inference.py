@@ -1,5 +1,6 @@
 """FunctionGemma loading and generation; heavy dependencies are imported lazily."""
 
+from collections import defaultdict
 from collections.abc import Sequence
 from pathlib import Path
 
@@ -105,7 +106,12 @@ class FunctionGemma:
         return self.generate_tool_calls([question])[0]
 
     def generate_tool_calls(self, questions: Sequence[str]) -> list[str]:
-        """Generate one continuation per question, in the original order."""
+        """Generate one continuation per question, in the original order.
+
+        Groups prompts by exact unpadded token length before calling ``generate`` so
+        no left-padding tokens are passed into Gemma 3's sliding-window attention,
+        and disables KV caching when a prompt reaches ``sliding_window``.
+        """
         if not questions:
             return []
 
@@ -119,25 +125,53 @@ class FunctionGemma:
             ]
             for question in questions
         ]
-        inputs = self.processor.apply_chat_template(
+        encoded = self.processor.apply_chat_template(
             conversations,
             tools=self.tools,
             add_generation_prompt=True,
             tokenize=True,
-            padding=True,
+            padding=False,
             return_dict=True,
-            return_tensors="pt",
-        ).to(self.model.device)
-        with torch.inference_mode():
-            output_ids = self.model.generate(
-                **inputs, max_new_tokens=128, do_sample=False, top_k=None, top_p=None,
-            )
-        # Generation begins after the full padded prompt width, not after each
-        # row's unpadded token count. Drop extra padding after shorter replies.
+        )
+        all_input_ids = encoded["input_ids"]
+        if all_input_ids and isinstance(all_input_ids[0], int):
+            all_input_ids = [all_input_ids]
+
+        groups: dict[int, list[int]] = defaultdict(list)
+        for index, token_ids in enumerate(all_input_ids):
+            groups[len(token_ids)].append(index)
+
         pad_token_id = _pad_token_id(self.processor)
-        continuations = output_ids[:, inputs["input_ids"].shape[-1]:].tolist()
-        if pad_token_id is not None:
-            for ids in continuations:
-                while ids and ids[-1] == pad_token_id:
-                    ids.pop()
-        return self.processor.batch_decode(continuations, skip_special_tokens=False)
+        sliding_window = getattr(getattr(self.model, "config", None), "sliding_window", None)
+        outputs = [""] * len(questions)
+
+        with torch.inference_mode():
+            for prompt_len, indices in groups.items():
+                input_ids = torch.tensor(
+                    [all_input_ids[i] for i in indices],
+                    dtype=torch.long,
+                    device=self.model.device,
+                )
+                attention_mask = torch.ones_like(input_ids)
+                generate_kwargs = {
+                    "input_ids": input_ids,
+                    "attention_mask": attention_mask,
+                    "max_new_tokens": 128,
+                    "do_sample": False,
+                    "top_k": None,
+                    "top_p": None,
+                }
+                if pad_token_id is not None:
+                    generate_kwargs["pad_token_id"] = pad_token_id
+                if sliding_window and prompt_len >= sliding_window:
+                    generate_kwargs["use_cache"] = False
+                output_ids = self.model.generate(**generate_kwargs)
+                continuations = output_ids[:, prompt_len:].tolist()
+                if pad_token_id is not None:
+                    for ids in continuations:
+                        while ids and ids[-1] == pad_token_id:
+                            ids.pop()
+                decoded = self.processor.batch_decode(continuations, skip_special_tokens=False)
+                for index, text in zip(indices, decoded):
+                    outputs[index] = text
+        return outputs

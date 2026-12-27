@@ -9,7 +9,7 @@ from unittest.mock import patch
 
 import pandas as pd
 
-from nfse.datasets import build_examples, write_jsonl
+from nfse.datasets import build_challenge_examples, build_examples, write_jsonl
 from nfse.evaluation import evaluate, evaluate_batched, summarize
 from nfse.inference import FunctionGemma, _configure_left_padding, _select_inference_dtype
 from nfse.parsing import parse_tool_call
@@ -78,6 +78,33 @@ class DataTests(unittest.TestCase):
     def test_empty_dataset(self):
         with self.assertRaises(ValueError):
             build_examples(self.df.iloc[:0])
+
+    def test_challenge_examples_use_only_held_out_states_and_out_of_scope(self):
+        _, _, _, manifest = build_examples(self.df)
+        challenge = build_challenge_examples(self.df, cities_per_state=2)
+        self.assertEqual(challenge, build_challenge_examples(self.df, cities_per_state=2))
+        tasks = {row['task'] for row in challenge}
+        self.assertEqual(tasks, {'city_paraphrase', 'statistics_paraphrase', 'list_paraphrase', 'out_of_scope'})
+        used_ufs = {row['uf'] for row in challenge if row['uf'] is not None}
+        self.assertEqual(used_ufs, set(manifest['test_states']))
+        self.assertFalse(used_ufs & set(manifest['validation_states']))
+        self.assertFalse(used_ufs & set(manifest['train_candidate_states']))
+        out_of_scope = [row for row in challenge if row['task'] == 'out_of_scope']
+        self.assertTrue(out_of_scope)
+        self.assertTrue(all(row['expected'] is None for row in out_of_scope))
+        with self.assertRaisesRegex(ValueError, 'cities_per_state must be positive'):
+            build_challenge_examples(self.df, cities_per_state=0)
+
+    def test_evaluation_rejects_malformed_call_for_none_expected(self):
+        example = {'question': 'q', 'task': 'out_of_scope', 'expected': None}
+        outputs = iter([
+            'Não há ferramenta para essa pergunta.',
+            'call:broken{',
+            'call:get_state_statistics{uf:<escape>SP<escape>}',
+        ])
+        results = evaluate([example] * 3, lambda _: next(outputs), self.lookup.registry)
+        self.assertEqual([r['exact_match'] for r in results], [True, False, False])
+        self.assertIsNotNone(results[1]['parse_error'])
 
     def test_evaluation(self):
         example = {'question': 'q', 'task': 'statistics', 'expected': {
@@ -159,11 +186,11 @@ class InferenceTests(unittest.TestCase):
         _configure_left_padding(processor)
         self.assertEqual(wrapped_tok.padding_side, 'left')
 
-    def test_generate_tool_calls_uses_left_padding_and_strips_pad_tokens(self):
+    def test_generate_tool_calls_buckets_equal_lengths_and_guards_sliding_window(self):
         class FakeTensor:
             def __init__(self, rows):
-                self.rows = rows
-                self.shape = (len(rows), len(rows[0]))
+                self.rows = [list(r) for r in rows]
+                self.shape = (len(self.rows), len(self.rows[0]))
 
             def __getitem__(self, key):
                 _, col_slice = key
@@ -172,12 +199,7 @@ class InferenceTests(unittest.TestCase):
             def tolist(self):
                 return [list(row) for row in self.rows]
 
-        class FakeBatch(dict):
-            def to(self, device):
-                self.device = device
-                return self
-
-        calls = {}
+        calls = {'generate': []}
 
         class FakeProcessor:
             padding_side = 'right'
@@ -185,29 +207,52 @@ class InferenceTests(unittest.TestCase):
 
             def apply_chat_template(self, conversations, **kwargs):
                 calls['padding_side'] = self.padding_side
-                calls['kwargs'] = kwargs
-                return FakeBatch({'input_ids': FakeTensor([[0, 10, 11], [12, 13, 14]])})
+                calls['template_kwargs'] = kwargs
+                # Mixed lengths: q0 (3), q1 (5 >= sliding_window), q2 (3)
+                return {'input_ids': [[10, 11, 12], [20, 21, 22, 23, 24], [30, 31, 32]]}
 
             def batch_decode(self, sequences, skip_special_tokens=False):
-                calls['decoded'] = sequences
                 return [','.join(map(str, seq)) for seq in sequences]
 
         class FakeModel:
             device = 'cuda:0'
+            config = SimpleNamespace(sliding_window=5)
 
             def generate(self, **kwargs):
-                return FakeTensor([[0, 10, 11, 5, 6, 0], [12, 13, 14, 7, 8, 9]])
+                calls['generate'].append(kwargs)
+                rows = kwargs['input_ids'].tolist()
+                # Append deterministic continuation tokens + trailing pad on first row
+                out = []
+                for idx, row in enumerate(rows):
+                    suffix = [row[0] + 1, row[0] + 2, 0] if idx == 0 else [row[0] + 3, row[0] + 4]
+                    out.append(row + suffix)
+                return FakeTensor(out)
 
-        fake_torch = SimpleNamespace(inference_mode=lambda: nullcontext())
+        fake_torch = SimpleNamespace(
+            long='long',
+            inference_mode=lambda: nullcontext(),
+            tensor=lambda data, dtype=None, device=None: FakeTensor(data),
+            ones_like=lambda tensor: FakeTensor([[1] * len(r) for r in tensor.rows]),
+        )
         runner = FunctionGemma(FakeProcessor(), FakeModel(), tools=[])
         with patch.dict(sys.modules, {'torch': fake_torch}):
-            outputs = runner.generate_tool_calls(['q1', 'q2'])
+            outputs = runner.generate_tool_calls(['q0', 'q1', 'q2'])
 
         self.assertEqual(calls['padding_side'], 'left')
-        self.assertNotIn('tokenizer_kwargs', calls['kwargs'])
-        self.assertTrue(calls['kwargs']['padding'])
-        self.assertEqual(calls['decoded'], [[5, 6], [7, 8, 9]])
-        self.assertEqual(outputs, ['5,6', '7,8,9'])
+        self.assertFalse(calls['template_kwargs']['padding'])
+        self.assertNotIn('tokenizer_kwargs', calls['template_kwargs'])
+        self.assertEqual(len(calls['generate']), 2)
+        # First sub-batch: width 3 (q0, q2), zero padding, default cache
+        gen0, gen1 = calls['generate']
+        self.assertEqual(gen0['input_ids'].tolist(), [[10, 11, 12], [30, 31, 32]])
+        self.assertEqual(gen0['attention_mask'].tolist(), [[1, 1, 1], [1, 1, 1]])
+        self.assertNotIn('use_cache', gen0)
+        # Second sub-batch: width 5 == sliding_window (q1), use_cache disabled
+        self.assertEqual(gen1['input_ids'].tolist(), [[20, 21, 22, 23, 24]])
+        self.assertEqual(gen1['attention_mask'].tolist(), [[1, 1, 1, 1, 1]])
+        self.assertFalse(gen1['use_cache'])
+        # Restored original order with trailing pad stripped
+        self.assertEqual(outputs, ['11,12', '21,22', '33,34'])
 
 
 if __name__ == '__main__':

@@ -45,10 +45,13 @@ class NotebookLauncherTests(unittest.TestCase):
         self.assertTrue(context["RUN_FINE_TUNING"])
         self.assertTrue(context["RUN_ADAPTER_EVALUATION"])
         self.assertTrue(context["COMPARE_MATCHED_BASE"])
+        self.assertTrue(context["RUN_CHALLENGE_EVALUATION"])
         self.assertFalse(context["SMOKE_TEST"])
         self.assertEqual(context["TRAIN_EPOCHS"], 2)
         self.assertEqual(context["ADAPTER_PATH"], context["TRAIN_OUTPUT_DIR"])
         self.assertEqual(context["RESULTS_ARCHIVE_PATH"].name, "nfse-evaluation-results.zip")
+        metadata = json.loads((ROOT / "kernel-metadata.json").read_text())
+        self.assertEqual(metadata["machine_shape"], "NvidiaTeslaT4")
 
 
 @unittest.skipUnless(

@@ -53,7 +53,8 @@ def _score(example: dict, raw: str, registry: Mapping[str, Callable]) -> dict:
         except Exception:
             pass
     return {**example, "raw_output": raw, "predicted": predicted,
-            "parse_error": parse_error, "exact_match": predicted == example["expected"],
+            "parse_error": parse_error,
+            "exact_match": parse_error is None and predicted == example["expected"],
             "executable": executable}
 
 
