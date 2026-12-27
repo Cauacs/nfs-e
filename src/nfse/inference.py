@@ -28,8 +28,28 @@ PT_BR_PROMPT = (
 )
 
 
+def _select_inference_dtype(torch_module):
+    """Use BF16 on Ampere+ CUDA GPUs and FP32 elsewhere; Gemma 3 overflows in FP16."""
+    if torch_module.cuda.is_available() and torch_module.cuda.get_device_capability()[0] >= 8:
+        return torch_module.bfloat16
+    return torch_module.float32
+
+
+def _configure_left_padding(processor) -> None:
+    """Configure decoder-only left padding directly on the underlying tokenizer."""
+    tokenizer = getattr(processor, "tokenizer", processor)
+    if hasattr(tokenizer, "padding_side"):
+        tokenizer.padding_side = "left"
+
+
+def _pad_token_id(processor):
+    tokenizer = getattr(processor, "tokenizer", processor)
+    return getattr(tokenizer, "pad_token_id", getattr(processor, "pad_token_id", None))
+
+
 class FunctionGemma:
     def __init__(self, processor, model, tools: list[dict], prompt: str = DEVELOPER_PROMPT):
+        _configure_left_padding(processor)
         self.processor = processor
         self.model = model
         self.tools = tools
@@ -44,33 +64,39 @@ class FunctionGemma:
             raise FileNotFoundError(
                 f"Checkpoint not found at {model_path}. Set FUNCTIONGEMMA_MODEL_PATH to the local checkpoint."
             )
+        import torch
         from transformers import AutoModelForCausalLM, AutoProcessor
         from transformers.utils import get_json_schema
+
+        use_cuda = torch.cuda.is_available()
+        # Gemma 3 / FunctionGemma activations overflow in FP16 on Turing (T4) GPUs,
+        # producing NaN logits and empty/<pad> outputs; use FP32 on T4 and BF16 on Ampere+.
+        dtype = _select_inference_dtype(torch)
+        device_map = {"": 0} if use_cuda else None
 
         # FunctionGemma uses the Gemma tokenizer; Transformers' Mistral regex
         # compatibility patch is not appropriate for its tokenizer.json.
         if adapter_path is None:
             processor = AutoProcessor.from_pretrained(model_path, fix_mistral_regex=False)
-            model = AutoModelForCausalLM.from_pretrained(model_path, dtype="auto", device_map="auto")
+            model = AutoModelForCausalLM.from_pretrained(
+                model_path, dtype=dtype, device_map=device_map,
+            )
             prompt = DEVELOPER_PROMPT
         else:
             adapter_path = Path(adapter_path)
             if not (adapter_path / "adapter_config.json").is_file():
                 raise FileNotFoundError(f"LoRA adapter not found at {adapter_path}.")
-            import torch
             from peft import PeftModel
             from transformers import AutoTokenizer
 
             processor = AutoTokenizer.from_pretrained(adapter_path, fix_mistral_regex=False)
-            # FunctionGemma fits on a single T4, which supports FP16 but not native BF16.
-            use_cuda = torch.cuda.is_available()
             model = AutoModelForCausalLM.from_pretrained(
-                model_path, dtype=torch.float16 if use_cuda else torch.float32,
-                device_map={"": 0} if use_cuda else None,
+                model_path, dtype=dtype, device_map=device_map,
             )
             with skip_torchao_dispatch():
                 model = PeftModel.from_pretrained(model, adapter_path)
             prompt = PT_BR_PROMPT
+        _configure_left_padding(processor)
         model.eval()
         tools = [get_json_schema(tool) for tool in lookup.registry.values()]
         return cls(processor, model, tools, prompt=prompt)
@@ -85,6 +111,7 @@ class FunctionGemma:
 
         import torch
 
+        _configure_left_padding(self.processor)
         conversations = [
             [
                 {"role": "developer", "content": self.prompt},
@@ -98,7 +125,6 @@ class FunctionGemma:
             add_generation_prompt=True,
             tokenize=True,
             padding=True,
-            tokenizer_kwargs={"padding_side": "left"},
             return_dict=True,
             return_tensors="pt",
         ).to(self.model.device)
@@ -108,8 +134,10 @@ class FunctionGemma:
             )
         # Generation begins after the full padded prompt width, not after each
         # row's unpadded token count. Drop extra padding after shorter replies.
+        pad_token_id = _pad_token_id(self.processor)
         continuations = output_ids[:, inputs["input_ids"].shape[-1]:].tolist()
-        for ids in continuations:
-            while ids and ids[-1] == self.processor.pad_token_id:
-                ids.pop()
+        if pad_token_id is not None:
+            for ids in continuations:
+                while ids and ids[-1] == pad_token_id:
+                    ids.pop()
         return self.processor.batch_decode(continuations, skip_special_tokens=False)

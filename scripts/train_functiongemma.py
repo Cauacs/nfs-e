@@ -205,7 +205,9 @@ def main():
         gradient_checkpointing=True, gradient_checkpointing_kwargs={"use_reentrant": False},
         ddp_find_unused_parameters=False, use_cpu=not cuda_devices, seed=args.seed,
         max_steps=1 if args.smoke_test else -1,
-        fp16=0 < gpu_major < 8,
+        # Gemma 3 / FunctionGemma overflows in FP16 on Turing/T4 GPUs; train in
+        # FP32 on T4 (270M fits easily) and use native BF16 on Ampere+ GPUs.
+        fp16=False,
         bf16=gpu_major >= 8,
     )
     trainer = Trainer(
