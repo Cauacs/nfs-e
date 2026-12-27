@@ -36,6 +36,20 @@ class NotebookLauncherTests(unittest.TestCase):
                 self.assertEqual(run.call_args.kwargs["env"]["CUDA_VISIBLE_DEVICES"],
                                  "3,5" if expected_ddp else "3")
 
+    def test_notebook_defaults_prepare_full_kaggle_run(self):
+        notebook = json.loads((ROOT / "nfs-e-gemmafunction-finetunning.ipynb").read_text())
+        sources = ["".join(cell["source"]) for cell in notebook["cells"]]
+        config = next(source for source in sources if source.startswith("# Notebook configuration"))
+        context = dict(Path=Path)
+        exec(config, context)
+        self.assertTrue(context["RUN_FINE_TUNING"])
+        self.assertTrue(context["RUN_ADAPTER_EVALUATION"])
+        self.assertTrue(context["COMPARE_MATCHED_BASE"])
+        self.assertFalse(context["SMOKE_TEST"])
+        self.assertEqual(context["TRAIN_EPOCHS"], 2)
+        self.assertEqual(context["ADAPTER_PATH"], context["TRAIN_OUTPUT_DIR"])
+        self.assertEqual(context["RESULTS_ARCHIVE_PATH"].name, "nfse-evaluation-results.zip")
+
 
 @unittest.skipUnless(
     (CHECKPOINT / "tokenizer.json").is_file()

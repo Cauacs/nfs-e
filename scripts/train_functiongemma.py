@@ -217,11 +217,34 @@ def main():
     )
     if trainer.args.world_size != world_size:
         raise RuntimeError(f"Trainer detected {trainer.args.world_size} processes, expected {world_size}.")
-    trainer.train()
+    train_result = trainer.train()
     trainer.save_model(args.output_dir)
     if trainer.is_world_process_zero():
         tokenizer.save_pretrained(args.output_dir)
+        summary = {
+            "epochs": args.epochs,
+            "learning_rate": args.learning_rate,
+            "batch_size_per_device": args.batch_size,
+            "gradient_accumulation_steps": accumulation,
+            "effective_batch_size": microbatch * accumulation,
+            "world_size": world_size,
+            "max_length": args.max_length,
+            "seed": args.seed,
+            "smoke_test": args.smoke_test,
+            "fp16": training_args.fp16,
+            "bf16": training_args.bf16,
+            "train_examples": len(train_data),
+            "validation_examples": len(validation_data),
+            "global_step": trainer.state.global_step,
+            "best_metric": trainer.state.best_metric,
+            "best_model_checkpoint": trainer.state.best_model_checkpoint,
+            "train_metrics": train_result.metrics,
+            "log_history": trainer.state.log_history,
+        }
+        summary_path = args.output_dir / "training_summary.json"
+        summary_path.write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
         print(f"Best checkpoint saved under {args.output_dir}")
+        print(f"Training summary saved to {summary_path}")
 
 
 if __name__ == "__main__":
