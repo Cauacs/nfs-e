@@ -1,12 +1,21 @@
 #!/usr/bin/env python3
-"""LoRA fine-tuning for FunctionGemma on the NFS-e tool-call JSONL files.
+"""LoRA and full-SFT fine-tuning for FunctionGemma on the NFS-e tool-call JSONL files.
 
-Example (Kaggle GPU):
+Example (Kaggle GPU — LoRA):
   python scripts/train_functiongemma.py \
     --model-path /kaggle/input/functiongemma/transformers/default/1 \
     --csv-path /kaggle/input/nfs-e-emissor-nacional-nos-5-570-municpios/...csv \
     --train train_candidates.jsonl --validation validation.jsonl \
+    --training-mode lora \
     --output-dir /kaggle/working/nfse-functiongemma-lora
+
+Example (Kaggle GPU — Full SFT at 270M scale):
+  python scripts/train_functiongemma.py \
+    --model-path /kaggle/input/functiongemma/transformers/default/1 \
+    --csv-path /kaggle/input/nfs-e-emissor-nacional-nos-5-570-municpios/...csv \
+    --train train_candidates.jsonl --validation validation.jsonl \
+    --training-mode full \
+    --output-dir /kaggle/working/nfse-functiongemma-full-sft
 """
 
 import argparse
@@ -211,6 +220,17 @@ class ToolCallCollator:
         }
 
 
+DEFAULT_LORA_LR = 2e-4
+DEFAULT_FULL_SFT_LR = 5e-5
+
+
+def count_parameters(model) -> tuple[int, int]:
+    """Return (trainable_parameters, total_parameters)."""
+    trainable = sum(p.numel() for p in model.parameters() if p.requires_grad)
+    total = sum(p.numel() for p in model.parameters())
+    return trainable, total
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--model-path", required=True, type=Path)
@@ -218,8 +238,19 @@ def main():
     parser.add_argument("--train", type=Path, default=Path("train_candidates.jsonl"))
     parser.add_argument("--validation", type=Path, default=Path("validation.jsonl"))
     parser.add_argument("--output-dir", type=Path, default=Path("runs/functiongemma-lora"))
+    parser.add_argument(
+        "--training-mode", choices=("lora", "full"), default="lora",
+        help="Train a LoRA adapter ('lora') or update all 270M parameters ('full').",
+    )
     parser.add_argument("--epochs", type=float, default=2)
-    parser.add_argument("--learning-rate", type=float, default=2e-4)
+    parser.add_argument(
+        "--learning-rate", type=float, default=None,
+        help=f"Defaults to {DEFAULT_LORA_LR:g} for LoRA and {DEFAULT_FULL_SFT_LR:g} for full SFT.",
+    )
+    parser.add_argument("--lora-r", type=int, default=8)
+    parser.add_argument("--lora-alpha", type=int, default=16)
+    parser.add_argument("--lora-dropout", type=float, default=0.05)
+    parser.add_argument("--optim", type=str, default="adamw_torch")
     parser.add_argument("--batch-size", type=int, default=1, help="Microbatch size per device.")
     parser.add_argument("--gradient-accumulation-steps", type=int,
                         help="Defaults to an effective batch of about 16 examples across all ranks.")
@@ -230,6 +261,12 @@ def main():
         help="Run one tiny CPU/GPU training step to test the training loop; not a real experiment.",
     )
     args = parser.parse_args()
+
+    learning_rate = (
+        args.learning_rate
+        if args.learning_rate is not None
+        else (DEFAULT_LORA_LR if args.training_mode == "lora" else DEFAULT_FULL_SFT_LR)
+    )
 
     world_size = int(os.environ.get("WORLD_SIZE", "1"))
     is_main = int(os.environ.get("RANK", "0")) == 0
@@ -253,7 +290,6 @@ def main():
 
     gpu_major = torch.cuda.get_device_capability()[0] if cuda_devices else 0
 
-    from peft import LoraConfig, get_peft_model
     import transformers
     from transformers import AutoModelForCausalLM, AutoTokenizer, Trainer, TrainingArguments, set_seed
     from transformers.utils import get_json_schema
@@ -269,7 +305,8 @@ def main():
         print(f"Transformers {transformers.__version__}; tokenizer: {type(tokenizer).__name__}", flush=True)
         if patched_template:
             print("Patched duplicate }<end_function_call> in FunctionGemma chat template.", flush=True)
-        print(f"Processes: {world_size}; visible CUDA devices: {cuda_devices}; "
+        print(f"Training mode: {args.training_mode}; learning rate: {learning_rate}; "
+              f"Processes: {world_size}; visible CUDA devices: {cuda_devices}; "
               f"microbatch per device: {args.batch_size}; gradient accumulation: {accumulation}; "
               f"effective batch: {microbatch * accumulation}", flush=True)
     train_rows = read_jsonl(args.train)
@@ -287,19 +324,34 @@ def main():
     # particular, don't load BF16 checkpoint weights directly on a Kaggle T4.
     model = AutoModelForCausalLM.from_pretrained(args.model_path, dtype=torch.float32)
     model.config.use_cache = False
-    with skip_torchao_dispatch():
-        model = get_peft_model(model, LoraConfig(
-            r=8, lora_alpha=16, lora_dropout=0.05, bias="none", task_type="CAUSAL_LM",
-            target_modules=["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"],
-        ))
+    if args.training_mode == "lora":
+        from peft import LoraConfig, get_peft_model
+
+        with skip_torchao_dispatch():
+            model = get_peft_model(model, LoraConfig(
+                r=args.lora_r, lora_alpha=args.lora_alpha, lora_dropout=args.lora_dropout,
+                bias="none", task_type="CAUSAL_LM",
+                target_modules=["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"],
+            ))
+    else:
+        for param in model.parameters():
+            param.requires_grad = True
+
+    trainable_params, total_params = count_parameters(model)
     if is_main:
-        model.print_trainable_parameters()
+        pct = 100.0 * trainable_params / total_params if total_params else 0.0
+        print(
+            f"trainable params: {trainable_params:,} || all params: {total_params:,} || "
+            f"trainable%: {pct:.4f}",
+            flush=True,
+        )
 
     training_args = TrainingArguments(
         output_dir=str(args.output_dir), num_train_epochs=args.epochs,
-        learning_rate=args.learning_rate, per_device_train_batch_size=args.batch_size,
+        learning_rate=learning_rate, per_device_train_batch_size=args.batch_size,
         per_device_eval_batch_size=args.batch_size,
         gradient_accumulation_steps=accumulation,
+        optim=args.optim,
         eval_strategy="epoch", save_strategy="epoch", load_best_model_at_end=True,
         metric_for_best_model="eval_loss", greater_is_better=False,
         logging_steps=1 if args.smoke_test else 25, logging_first_step=True,
@@ -324,8 +376,17 @@ def main():
     if trainer.is_world_process_zero():
         tokenizer.save_pretrained(args.output_dir)
         summary = {
+            "training_mode": args.training_mode,
+            "trainable_parameters": trainable_params,
+            "total_parameters": total_params,
             "epochs": args.epochs,
-            "learning_rate": args.learning_rate,
+            "learning_rate": learning_rate,
+            "optim": args.optim,
+            "lora_config": (
+                {"r": args.lora_r, "lora_alpha": args.lora_alpha, "lora_dropout": args.lora_dropout}
+                if args.training_mode == "lora"
+                else None
+            ),
             "batch_size_per_device": args.batch_size,
             "gradient_accumulation_steps": accumulation,
             "effective_batch_size": microbatch * accumulation,

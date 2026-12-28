@@ -19,10 +19,19 @@ STAGING = ROOT / "build" / "kaggle-code"
 DATASET_ID = "causene/nfse-code"
 
 
+STAGED_SCRIPTS: tuple[str, ...] = (
+    "train_functiongemma.py",
+    "merge_and_export.py",
+    "compare_mitigation_levers.py",
+    "benchmark_serving.py",
+)
+
+
 def stage() -> Path:
     files = [ROOT / name for name in ("pyproject.toml", "requirements.txt", "README.md")]
     files += sorted((ROOT / "src" / "nfse").glob("*.py"))
-    files.append(ROOT / "scripts" / "train_functiongemma.py")
+    scripts = [ROOT / "scripts" / name for name in STAGED_SCRIPTS]
+    files.extend(scripts)
     if not (ROOT / "src" / "nfse" / "__init__.py").is_file():
         raise FileNotFoundError("Missing nfse package")
     if STAGING.exists():
@@ -37,10 +46,9 @@ def stage() -> Path:
             info = zipfile.ZipInfo(name, date_time=(2020, 1, 1, 0, 0, 0))
             info.compress_type = zipfile.ZIP_DEFLATED
             archive.writestr(info, content)
-    trainer = ROOT / "scripts" / "train_functiongemma.py"
-    # Kaggle's dataset uploader skips nested directories by default; stage a root copy.
-    trainer_staged = STAGING / trainer.name
-    shutil.copy2(trainer, trainer_staged)
+    # Kaggle's dataset uploader skips nested directories by default; stage root copies.
+    for script_path in scripts:
+        shutil.copy2(script_path, STAGING / script_path.name)
     manifest = {"sha256": hashes}
     metadata = {
         "id": DATASET_ID,

@@ -122,3 +122,107 @@ def summarize(results: list[dict]) -> dict:
         **_refusal_metrics(results),
         "by_task": summary,
     }
+
+
+def decompose_errors(
+    results: list[dict],
+    *,
+    valid_tools: set[str] | frozenset[str] | Sequence[str] | None = None,
+) -> dict:
+    """Break predictions into syntax/schema vs semantic routing/argument/refusal buckets.
+
+    Separates failure modes that grammar-constrained decoding can fix (parse errors,
+    unknown tools, non-executable argument schemas) from those that require
+    fine-tuning (wrong tool selection, entity/argument extraction, refusal policy).
+    """
+    allowed = set(valid_tools) if valid_tools is not None else None
+    counts = {
+        "exact_match": 0,
+        "parse_error": 0,
+        "missed_refusal": 0,
+        "false_refusal": 0,
+        "unknown_tool": 0,
+        "wrong_tool": 0,
+        "wrong_args_same_tool": 0,
+    }
+    wrong_args_subtypes = {
+        "not_executable": 0,
+        "empty_db_result": 0,
+        "wrong_value_with_db_hit": 0,
+    }
+    in_scope_total = 0
+    in_scope_correct_tool = 0
+    in_scope_executable = 0
+
+    for row in results:
+        expected = row.get("expected")
+        predicted = row.get("predicted")
+        parse_error = row.get("parse_error")
+
+        if expected is not None:
+            in_scope_total += 1
+            if row.get("executable"):
+                in_scope_executable += 1
+            if (
+                parse_error is None
+                and isinstance(predicted, dict)
+                and predicted.get("function") == expected.get("function")
+            ):
+                in_scope_correct_tool += 1
+
+        if row.get("exact_match"):
+            counts["exact_match"] += 1
+            continue
+        if parse_error is not None:
+            counts["parse_error"] += 1
+            continue
+        if expected is None:
+            counts["missed_refusal"] += 1
+            continue
+        if predicted is None:
+            counts["false_refusal"] += 1
+            continue
+
+        pred_fn = predicted.get("function")
+        exp_fn = expected.get("function")
+        if allowed is not None and pred_fn not in allowed:
+            counts["unknown_tool"] += 1
+        elif allowed is None and not row.get("executable") and pred_fn != exp_fn:
+            counts["unknown_tool"] += 1
+        elif pred_fn != exp_fn:
+            counts["wrong_tool"] += 1
+        else:
+            counts["wrong_args_same_tool"] += 1
+            if not row.get("executable"):
+                wrong_args_subtypes["not_executable"] += 1
+            elif not row.get("db_hit"):
+                wrong_args_subtypes["empty_db_result"] += 1
+            else:
+                wrong_args_subtypes["wrong_value_with_db_hit"] += 1
+
+    total = len(results)
+    schema_or_syntax_errors = (
+        counts["parse_error"]
+        + counts["unknown_tool"]
+        + wrong_args_subtypes["not_executable"]
+    )
+    semantic_errors = (
+        counts["wrong_tool"]
+        + counts["missed_refusal"]
+        + counts["false_refusal"]
+        + wrong_args_subtypes["empty_db_result"]
+        + wrong_args_subtypes["wrong_value_with_db_hit"]
+    )
+    return {
+        "total": total,
+        "counts": counts,
+        "wrong_args_subtypes": wrong_args_subtypes,
+        "rates": {
+            "exact_match_rate": _rate(counts["exact_match"], total),
+            "parse_error_rate": _rate(counts["parse_error"], total),
+            "schema_or_syntax_error_rate": _rate(schema_or_syntax_errors, total),
+            "semantic_error_rate": _rate(semantic_errors, total),
+            "in_scope_tool_selection_accuracy": _rate(in_scope_correct_tool, in_scope_total),
+            "in_scope_executable_rate": _rate(in_scope_executable, in_scope_total),
+        },
+    }

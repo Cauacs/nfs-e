@@ -24,12 +24,18 @@ class KagglePublishTests(unittest.TestCase):
             with zipfile.ZipFile(stage / 'nfse-code.zip') as archive:
                 names = archive.namelist()
                 self.assertIn('src/nfse/__init__.py', names)
-                self.assertIn('scripts/train_functiongemma.py', names)
-                self.assertTrue(all(n.startswith('src/nfse/') or n in {
-                    'README.md', 'pyproject.toml', 'requirements.txt',
+                expected_scripts = {
                     'scripts/train_functiongemma.py',
-                } for n in names))
-                self.assertTrue((stage / 'train_functiongemma.py').is_file())
+                    'scripts/merge_and_export.py',
+                    'scripts/compare_mitigation_levers.py',
+                    'scripts/benchmark_serving.py',
+                }
+                for script_rel in expected_scripts:
+                    self.assertIn(script_rel, names)
+                    self.assertTrue((stage / Path(script_rel).name).is_file())
+                self.assertTrue(all(n.startswith('src/nfse/') or n in (
+                    {'README.md', 'pyproject.toml', 'requirements.txt'} | expected_scripts
+                ) for n in names))
                 manifest = json.loads((stage / 'source-manifest.json').read_text())
                 self.assertEqual(set(names), set(manifest['sha256']))
 

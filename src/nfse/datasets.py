@@ -2412,6 +2412,102 @@ def build_challenge_examples(df: pd.DataFrame, *, cities_per_state: int = 16) ->
     return examples
 
 
+def normalize_v1_challenge_rows(rows: list[dict]) -> list[dict]:
+    """Translate legacy v1 list_municipalities expected arguments to the v2 schema."""
+    normalized: list[dict] = []
+    for row in rows:
+        expected = row.get("expected")
+        if (
+            isinstance(expected, dict)
+            and expected.get("function") == "list_municipalities"
+            and isinstance(expected.get("arguments"), dict)
+            and "emissor_nacional" in expected["arguments"]
+            and "criterio" not in expected["arguments"]
+        ):
+            args = expected["arguments"]
+            new_expected = {
+                "function": "list_municipalities",
+                "arguments": {
+                    "uf": args["uf"],
+                    "criterio": "emissor_nacional",
+                    "valor": args["emissor_nacional"],
+                },
+            }
+            normalized.append({**row, "expected": new_expected})
+        else:
+            normalized.append(dict(row))
+    return normalized
+
+
+def build_v1_challenge_examples(
+    df: pd.DataFrame,
+    *,
+    cities_per_state: int = 16,
+    v2_schema: bool = True,
+) -> list[dict]:
+    """Reproduce the original 186-example v1 challenge suite for regression checks.
+
+    Uses the exact v1 templates and held-out UF ordering so v2 models can be
+    regression-checked against the original challenge benchmark. When
+    ``v2_schema=True`` (default), legacy ``list_municipalities(uf, emissor_nacional)``
+    targets are mapped to ``list_municipalities(uf, criterio, valor)``.
+    """
+    if cities_per_state < 1:
+        raise ValueError("cities_per_state must be positive")
+    _, test_states = _select_test_states(df)
+    sorted_test_states = sorted(test_states)
+    lookup = LookupTools(df)
+    by_uf = _state_city_records(lookup, sorted_test_states)
+    v1_city_templates = CHALLENGE_CITY_TEMPLATES[:8]
+    v1_state_templates = CHALLENGE_STATE_TEMPLATES[:5]
+    v1_list_templates = CHALLENGE_LIST_TEMPLATES[:4]
+    examples: list[dict] = []
+
+    for uf in sorted_test_states:
+        records = by_uf[uf]
+        fields_uf = _state_fields(uf)
+        ranked_city = sorted(
+            records,
+            key=lambda r: hashlib.sha256(f"challenge:{uf}:{r['city']}".encode()).hexdigest(),
+        )
+        for idx, rec in enumerate(ranked_city[:cities_per_state]):
+            template = v1_city_templates[idx % len(v1_city_templates)]
+            examples.append(_make_row(
+                "challenge",
+                "city_paraphrase",
+                template.format(city=rec["city"], **fields_uf),
+                {"function": "get_municipality_info", "arguments": {"municipio": rec["city"], "uf": uf}},
+                uf,
+            ))
+
+        for template in v1_state_templates:
+            examples.append(_make_row(
+                "challenge",
+                "statistics_paraphrase",
+                template.format(**fields_uf),
+                {"function": "get_state_statistics", "arguments": {"uf": uf}},
+                uf,
+            ))
+
+        for template, criterio, status in v1_list_templates:
+            arguments = (
+                {"uf": uf, "criterio": criterio, "valor": status}
+                if v2_schema
+                else {"uf": uf, "emissor_nacional": status}
+            )
+            examples.append(_make_row(
+                "challenge",
+                "list_paraphrase",
+                template.format(**fields_uf),
+                {"function": "list_municipalities", "arguments": arguments},
+                uf,
+            ))
+
+    for question in CHALLENGE_OUT_OF_SCOPE_QUESTIONS:
+        examples.append(_make_row("challenge", "out_of_scope", question, None, None))
+    return examples
+
+
 def write_jsonl(path: str | Path, rows) -> None:
     """Write JSONL using the notebook's original Unicode-preserving format."""
     with open(path, "w", encoding="utf-8") as f:
