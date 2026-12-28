@@ -9,9 +9,15 @@ from unittest.mock import patch
 
 import pandas as pd
 
-from nfse.datasets import build_challenge_examples, build_examples, write_jsonl
+from nfse.datasets import (
+    UF_TO_STATE_NAME,
+    build_challenge_examples,
+    build_examples,
+    template_inventory,
+    write_jsonl,
+)
 from nfse.evaluation import evaluate, evaluate_batched, summarize
-from nfse.inference import FunctionGemma, _configure_left_padding, _select_inference_dtype
+from nfse.inference import FunctionGemma, PT_BR_PROMPT, _configure_left_padding, _select_inference_dtype
 from nfse.parsing import parse_tool_call
 from nfse.resources import load_data, resolve_paths
 from nfse.tools import LookupTools
@@ -269,13 +275,15 @@ class DataTests(unittest.TestCase):
         test, validation, train, manifest = build_examples(self.df)
         self.assertEqual((test, validation, train, manifest), build_examples(self.df))
         self.assertTrue(test)
-        partitions = [set(e['uf'] for e in rows) for rows in (test, validation, train)]
+        self.assertEqual(manifest['version'], 'v2')
+        self.assertTrue(manifest['template_disjoint'])
+        partitions = [{e['uf'] for e in rows if e['uf'] is not None} for rows in (test, validation, train)]
         self.assertFalse(partitions[0] & partitions[1])
         self.assertFalse(partitions[0] & partitions[2])
         self.assertFalse(partitions[1] & partitions[2])
-        self.assertEqual(len(test) + len(validation) + len(train), 3 * len(self.df) + 4 * 2)
         self.assertEqual(partitions[0], set(manifest['test_states']))
         self.assertEqual(partitions[1], set(manifest['validation_states']))
+        self.assertEqual(partitions[2], set(manifest['train_candidate_states']))
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / 'test.jsonl'
             write_jsonl(path, test)
@@ -285,12 +293,120 @@ class DataTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             build_examples(self.df.iloc[:0])
 
+    def test_template_inventory_is_strictly_disjoint_across_all_splits(self):
+        inventory = template_inventory()
+        splits = ('train_candidate', 'validation', 'test', 'challenge')
+        self.assertEqual(set(inventory), set(splits))
+        for split in splits:
+            self.assertTrue(inventory[split], f'expected templates for {split}')
+        for idx, left in enumerate(splits):
+            for right in splits[idx + 1:]:
+                with self.subTest(left=left, right=right):
+                    self.assertEqual(inventory[left] & inventory[right], set())
+
+    def test_v2_dataset_balance_delimiters_positions_and_disjointness_on_real_csv(self):
+        csv_path = Path(__file__).resolve().parents[1] / 'resources/nfse_emissor_nacional_municipios_2026-11-20.csv'
+        if not csv_path.is_file():
+            self.skipTest('real CSV not present')
+        df = load_data(csv_path)
+        lookup = LookupTools(df)
+        test, validation, train, manifest = build_examples(df)
+        challenge = build_challenge_examples(df)
+
+        # Training size and balanced tool/refusal distribution.
+        self.assertGreaterEqual(len(train), 7000)
+        self.assertLessEqual(len(train), 7200)
+        train_counts = manifest['train_tool_counts']
+        self.assertEqual(set(train_counts) - {'out_of_scope'}, set(lookup.registry))
+        self.assertLessEqual(train_counts['get_municipality_info'] / len(train), 0.25)
+        for tool_name in lookup.registry:
+            self.assertGreaterEqual(train_counts[tool_name] / len(train), 0.08, msg=tool_name)
+        self.assertGreaterEqual(train_counts['out_of_scope'], 800)
+        self.assertLessEqual(train_counts['out_of_scope'], 1000)
+
+        # Hard-negative out-of-scope training examples mention real cities and NFS-e/tax/weather terms.
+        train_oos = [row for row in train if row['expected'] is None]
+        oos_text = ' '.join(row['question'].casefold() for row in train_oos)
+        for keyword in ('iss', 'certificado', 'previsão do tempo', 'nfs-e'):
+            self.assertIn(keyword, oos_text)
+        self.assertTrue(any(row['uf'] is not None for row in train_oos))
+
+        # Positional (~80% mid-sentence city), unseen delimiters, and full state names -> 2-letter UF.
+        for name, rows in (('train', train), ('validation', validation), ('test', test)):
+            city_rows = [
+                row for row in rows
+                if row['expected'] and row['expected']['function'] == 'get_municipality_info'
+            ]
+            mid_ratio = sum(
+                not row['question'].startswith(row['expected']['arguments']['municipio'])
+                for row in city_rows
+            ) / len(city_rows)
+            with self.subTest(split=name):
+                self.assertGreaterEqual(mid_ratio, 0.75)
+                self.assertLessEqual(mid_ratio, 0.85)
+                self.assertTrue(any(
+                    f"{row['expected']['arguments']['municipio']}/{row['expected']['arguments']['uf']}"
+                    in row['question']
+                    for row in city_rows
+                ))
+                self.assertTrue(any(
+                    f"{row['expected']['arguments']['municipio']} - {row['expected']['arguments']['uf']}"
+                    in row['question']
+                    for row in city_rows
+                ))
+                self.assertTrue(any(
+                    UF_TO_STATE_NAME[row['expected']['arguments']['uf']] in row['question']
+                    for row in city_rows
+                ))
+
+        # Held-out test maps full state name "Minas Gerais" -> "MG".
+        self.assertTrue(any(
+            'Minas Gerais' in row['question']
+            and row['expected'] is not None
+            and row['expected']['arguments'].get('uf') == 'MG'
+            for row in test
+        ))
+
+        # Zero rendered question overlap across all 4 splits and zero UF overlap across train/val/test.
+        question_sets = {
+            name: {row['question'] for row in rows}
+            for name, rows in (('train', train), ('validation', validation), ('test', test), ('challenge', challenge))
+        }
+        names = tuple(question_sets)
+        for idx, left in enumerate(names):
+            for right in names[idx + 1:]:
+                self.assertEqual(question_sets[left] & question_sets[right], set())
+
+        uf_sets = {
+            name: {row['uf'] for row in rows if row['uf'] is not None}
+            for name, rows in (('train', train), ('validation', validation), ('test', test))
+        }
+        self.assertFalse(uf_sets['train'] & uf_sets['validation'])
+        self.assertFalse(uf_sets['train'] & uf_sets['test'])
+        self.assertFalse(uf_sets['validation'] & uf_sets['test'])
+
+        # Validation and challenge calls all execute cleanly against the real CSV.
+        for row in validation + challenge:
+            if row['expected'] is not None:
+                fn = lookup.registry[row['expected']['function']]
+                fn(**row['expected']['arguments'])
+
     def test_challenge_examples_use_only_held_out_states_and_out_of_scope(self):
         _, _, _, manifest = build_examples(self.df)
         challenge = build_challenge_examples(self.df, cities_per_state=2)
         self.assertEqual(challenge, build_challenge_examples(self.df, cities_per_state=2))
         tasks = {row['task'] for row in challenge}
-        self.assertEqual(tasks, {'city_paraphrase', 'statistics_paraphrase', 'list_paraphrase', 'out_of_scope'})
+        self.assertEqual(tasks, {
+            'city_paraphrase',
+            'ibge_paraphrase',
+            'search_paraphrase',
+            'statistics_paraphrase',
+            'region_statistics_paraphrase',
+            'list_paraphrase',
+            'rank_states_paraphrase',
+            'list_capitals_paraphrase',
+            'out_of_scope',
+        })
         used_ufs = {row['uf'] for row in challenge if row['uf'] is not None}
         self.assertEqual(used_ufs, set(manifest['test_states']))
         self.assertFalse(used_ufs & set(manifest['validation_states']))
@@ -394,6 +510,12 @@ class DataTests(unittest.TestCase):
 
 
 class InferenceTests(unittest.TestCase):
+    def test_pt_br_prompt_explicitly_instructs_brief_portuguese_refusal_without_calling_function(self):
+        lowered = PT_BR_PROMPT.casefold()
+        self.assertIn('fora do escopo', lowered)
+        self.assertIn('brevemente em português', lowered)
+        self.assertIn('sem chamar nenhuma função', lowered)
+
     def test_select_inference_dtype_avoids_fp16_on_t4(self):
         for available, capability, expected in (
             (False, (7, 5), 'fp32'),

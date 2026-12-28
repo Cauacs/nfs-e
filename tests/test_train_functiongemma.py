@@ -278,3 +278,24 @@ class ToolCallDatasetTests(unittest.TestCase):
         self.assertEqual(len(dataset), 3)
         for item in dataset:
             self.assertLessEqual(len(item["input_ids"]), 1024)
+
+    def test_v2_generated_dataset_samples_tokenize_under_max_length(self):
+        csv_path = ROOT / "resources/nfse_emissor_nacional_municipios_2026-11-20.csv"
+        if not csv_path.is_file():
+            self.skipTest("real CSV not present")
+        from nfse.datasets import build_examples
+
+        _, validation, train, _ = build_examples(self.train.load_data(csv_path))
+        # Take the longest question per task from train and validation so every tool + refusal is checked.
+        selected = []
+        for rows in (train, validation):
+            by_task = {}
+            for row in rows:
+                current = by_task.get(row["task"])
+                if current is None or len(row["question"]) > len(current["question"]):
+                    by_task[row["task"]] = row
+            selected.extend(by_task.values())
+        dataset = self.train.ToolCallDataset(selected, self.tokenizer, self.tools, 1024)
+        self.assertEqual(len(dataset), 18)
+        for item in dataset:
+            self.assertLessEqual(len(item["input_ids"]), 1024)

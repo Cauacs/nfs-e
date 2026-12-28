@@ -48,7 +48,7 @@ The executed notebook is saved under `runs/local-baseline/`; JSON/JSONL artifact
 
 - `src/nfse/resources.py`: resource paths and CSV loading.
 - `src/nfse/tools.py`: `LookupTools(df)` binds the 8 v2 NFS-e lookup methods (`get_municipality_info`, `get_municipality_by_ibge`, `search_municipality`, `get_state_statistics`, `get_region_statistics`, `list_municipalities`, `rank_states`, `list_capitals`) to a dataframe; `.registry` exposes callable tools.
-- `src/nfse/datasets.py`: deterministic UF split, template examples, and JSONL writing.
+- `src/nfse/datasets.py`: deterministic UF split, balanced template-disjoint v2 dataset generation across all 8 tools + hard-negative refusals, and JSONL writing.
 - `src/nfse/parsing.py`: FunctionGemma call parser, without model dependencies.
 - `src/nfse/inference.py`: explicit model loading and deterministic generation.
 - `src/nfse/evaluation.py`: scoring via an injected generation function and tool registry, plus summaries.
