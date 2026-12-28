@@ -52,7 +52,9 @@ class NotebookLauncherTests(unittest.TestCase):
         self.assertEqual(context["ADAPTER_PATH"], context["TRAIN_OUTPUT_DIR"])
         self.assertEqual(context["RESULTS_ARCHIVE_PATH"].name, "nfse-evaluation-results.zip")
         metadata = json.loads((ROOT / "kernel-metadata.json").read_text())
+        self.assertTrue(metadata["enable_gpu"])
         self.assertEqual(metadata["machine_shape"], "NvidiaTeslaT4")
+        self.assertFalse(str(metadata.get("docker_image", "")).startswith("gcr.io/kaggle-images/"))
 
 
 @unittest.skipUnless(

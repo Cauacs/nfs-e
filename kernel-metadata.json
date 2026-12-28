@@ -19,6 +19,6 @@
   "model_sources": [
     "google/functiongemma/Transformers/functiongemma-270m-it/1"
   ],
-  "docker_image": "gcr.io/kaggle-images/python@sha256:7de5e1496c568335455c8bb1f86f5c36f0591e87e92e9aa9f0eefcd07f227c66",
+  "docker_image_pinning_type": "latest",
   "machine_shape": "NvidiaTeslaT4"
 }
