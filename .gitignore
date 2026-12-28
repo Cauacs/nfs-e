@@ -20,3 +20,7 @@ runs/
 .env.*
 !.env.example
 .kaggle/
+# Editor auto-saves and downloaded run bundles
+#*#
+*.zip
+validation.jsonl
