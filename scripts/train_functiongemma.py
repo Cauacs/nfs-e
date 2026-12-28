@@ -58,6 +58,38 @@ def patch_functiongemma_chat_template(tokenizer) -> bool:
     return False
 
 
+DEFAULT_REFUSAL_RESPONSE = (
+    "Não há uma ferramenta disponível para responder a essa pergunta. "
+    "Posso apenas consultar a adesão de municípios e estados ao emissor nacional da NFS-e."
+)
+
+_FORBIDDEN_REFUSAL_TOKENS = (
+    "<start_function_call>",
+    "<end_function_call>",
+    "<start_function_response>",
+    "<end_of_turn>",
+)
+
+
+def _resolve_refusal_response(row: dict, location: str) -> str:
+    """Return a validated plain-text Portuguese refusal response for expected=None rows."""
+    response = row.get("response")
+    if response is None:
+        return DEFAULT_REFUSAL_RESPONSE
+    if not isinstance(response, str) or not response.strip():
+        raise ValueError(f"{location}: expected non-empty string response when expected is None")
+    text = response.strip()
+    if any(token in text for token in _FORBIDDEN_REFUSAL_TOKENS):
+        raise ValueError(f"{location}: refusal response must be plain text without control tokens")
+    try:
+        parsed = parse_tool_call(text)
+    except ValueError as error:
+        raise ValueError(f"{location}: refusal response looks like a malformed tool call") from error
+    if parsed is not None:
+        raise ValueError(f"{location}: refusal response must not contain a tool call")
+    return text
+
+
 def read_jsonl(path: Path) -> list[dict]:
     with path.open(encoding="utf-8") as stream:
         rows = [json.loads(line) for line in stream if line.strip()]
@@ -67,7 +99,9 @@ def read_jsonl(path: Path) -> list[dict]:
         if not all(key in row for key in ("question", "expected")):
             raise ValueError(f"{path}:{index}: expected question and expected fields")
         expected = row["expected"]
-        if set(expected) != {"function", "arguments"}:
+        if expected is None:
+            _resolve_refusal_response(row, f"{path}:{index}")
+        elif not isinstance(expected, dict) or set(expected) != {"function", "arguments"}:
             raise ValueError(f"{path}:{index}: invalid expected tool-call shape")
     return rows
 
@@ -78,12 +112,28 @@ class ToolCallDataset(Dataset):
         self.items = []
         for index, row in enumerate(rows, 1):
             expected = row["expected"]
+            if expected is None:
+                refusal = _resolve_refusal_response(row, f"Example {index}")
+                assistant_message = {"role": "assistant", "content": refusal}
+            elif isinstance(expected, dict) and set(expected) == {"function", "arguments"}:
+                refusal = None
+                assistant_message = {
+                    "role": "assistant",
+                    "tool_calls": [{
+                        "type": "function",
+                        "function": {
+                            "name": expected["function"],
+                            "arguments": expected["arguments"],
+                        },
+                    }],
+                }
+            else:
+                raise ValueError(f"Example {index}: invalid expected tool-call shape")
+
             messages = [
                 {"role": "developer", "content": PT_BR_PROMPT},
                 {"role": "user", "content": row["question"]},
-                {"role": "assistant", "tool_calls": [{"type": "function", "function": {
-                    "name": expected["function"], "arguments": expected["arguments"]
-                }}]},
+                assistant_message,
             ]
             # Render the conversation as in Google's FunctionGemma SFT guide.
             # Keep the separately encoded generation prompt identical to inference,
@@ -95,19 +145,38 @@ class ToolCallDataset(Dataset):
                 messages, tools=tools, add_generation_prompt=False, tokenize=False,
             )
             target = full_text.removeprefix(prompt)
-            if (
-                target == full_text
-                or not target.startswith("<start_function_call>")
-                or not target.endswith("}<end_function_call><start_function_response>")
-                or target.count("<end_function_call>") != 1
-                or parse_tool_call(target) != expected
-            ):
-                raise ValueError(
-                    f"Example {index}: unexpected rendered tool-call target {target!r}. "
-                    "Check the FunctionGemma chat template."
-                )
-            # The template emits its own BOS. The target starts with a special
-            # token, so encoding it separately preserves the call boundary.
+            if expected is None:
+                try:
+                    parsed = parse_tool_call(target)
+                except ValueError as error:
+                    raise ValueError(
+                        f"Example {index}: unexpected rendered refusal target {target!r}. "
+                        "Check the FunctionGemma chat template."
+                    ) from error
+                if (
+                    target == full_text
+                    or target != f"{refusal}<end_of_turn>\n"
+                    or parsed is not None
+                ):
+                    raise ValueError(
+                        f"Example {index}: unexpected rendered refusal target {target!r}. "
+                        "Check the FunctionGemma chat template."
+                    )
+            else:
+                if (
+                    target == full_text
+                    or not target.startswith("<start_function_call>")
+                    or not target.endswith("}<end_function_call><start_function_response>")
+                    or target.count("<end_function_call>") != 1
+                    or parse_tool_call(target) != expected
+                ):
+                    raise ValueError(
+                        f"Example {index}: unexpected rendered tool-call target {target!r}. "
+                        "Check the FunctionGemma chat template."
+                    )
+            # The template emits its own BOS and ends the prompt with
+            # `<start_of_turn>model\n`, so encoding prompt and target separately
+            # preserves the exact turn boundary for both tool calls and refusals.
             prompt_ids = tokenizer(prompt, add_special_tokens=False)["input_ids"]
             target_ids = tokenizer(target, add_special_tokens=False)["input_ids"]
             full_ids = prompt_ids + target_ids
