@@ -107,7 +107,7 @@ def build_examples(df: pd.DataFrame) -> tuple[list[dict], list[dict], list[dict]
             add("statistics", template.format(uf=uf), "get_state_statistics", {"uf": uf})
         for template, status, verb in LIST_TEMPLATES:
             add("list", template.format(uf=uf, verb=verb),
-                "list_municipalities", {"uf": uf, "emissor_nacional": status})
+                "list_municipalities", {"uf": uf, "criterio": "emissor_nacional", "valor": status})
 
     baseline_test = [e for e in examples if e["split"] == "test"]
     validation = [e for e in examples if e["split"] == "validation"]
@@ -165,7 +165,10 @@ def build_challenge_examples(df: pd.DataFrame, *, cities_per_state: int = 16) ->
                 "split": "challenge",
                 "task": "list_paraphrase",
                 "question": template.format(uf=uf),
-                "expected": {"function": "list_municipalities", "arguments": {"uf": uf, "emissor_nacional": status}},
+                "expected": {
+                    "function": "list_municipalities",
+                    "arguments": {"uf": uf, "criterio": "emissor_nacional", "valor": status},
+                },
                 "uf": uf,
             })
 

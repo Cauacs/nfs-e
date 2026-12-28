@@ -8,24 +8,17 @@ from .peft_compat import skip_torchao_dispatch
 from .tools import LookupTools
 
 DEVELOPER_PROMPT = (
-    "You are an NFS-e function-calling assistant. Choose the tool that matches the "
-    "scope of the question. If the user asks about one named city or municipality, "
-    "ALWAYS call get_municipality_info with its name and two-letter state abbreviation; "
-    "do not call get_state_statistics for a single-city question. Use get_state_statistics "
-    "ONLY for state-wide totals, counts, or adoption percentages. Use list_municipalities "
-    "ONLY when asked to list cities in a state filtered by issuer status. For example, "
-    "'Franca, SP uses the national NFS-e issuer?' is a single-city lookup: call "
-    "get_municipality_info with municipio='Franca' and uf='SP'."
+    "You are an NFS-e function-calling assistant for Brazilian municipalities. "
+    "Select the single tool that matches the question scope (city+UF, 7-digit IBGE code, "
+    "city without UF, state stats, region/national stats, filtered city list, state ranking, "
+    "or state capitals), or decline in plain text if out of scope."
 )
 
 
 PT_BR_PROMPT = (
-    "Você é um assistente brasileiro que seleciona ferramentas para consultas sobre a NFS-e. "
-    "Responda usando somente a chamada de ferramenta apropriada, sem inventar dados. "
-    "Para uma cidade específica, use get_municipality_info com o município e a UF. "
-    "Para totais ou percentuais de um estado, use get_state_statistics. "
-    "Para pedir uma lista de cidades filtrada pela adesão, use list_municipalities; "
-    "emissor_nacional deve ser 'sim' ou 'nao'. Interprete perguntas em português do Brasil."
+    "Você é um assistente brasileiro para consultas sobre a NFS-e nacional. "
+    "Responda apenas com a chamada de ferramenta adequada sem inventar dados, "
+    "ou recuse em português quando a pergunta estiver fora do escopo."
 )
 
 

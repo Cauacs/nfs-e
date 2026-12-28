@@ -254,3 +254,27 @@ class ToolCallDatasetTests(unittest.TestCase):
         rows = [{"question": "Qual a capital do Brasil?", "expected": None}]
         with self.assertRaisesRegex(ValueError, r"unexpected rendered refusal target"):
             self.train.ToolCallDataset(rows, BrokenRefusalTokenizer(), self.tools, 1024)
+
+    def test_v2_tools_schema_typed_and_empty_calls_fit_max_length(self):
+        self.assertEqual(len(self.tools), 8)
+        rows = [
+            {
+                "question": "Quais são os 5 estados com maior adesão ao padrão RFB?",
+                "expected": {
+                    "function": "rank_states",
+                    "arguments": {"criterio": "padrao_emissao_rfb", "limite": 5, "ordem": "maior"},
+                },
+            },
+            {
+                "question": "Liste todas as capitais brasileiras e seu status na NFS-e.",
+                "expected": {"function": "list_capitals", "arguments": {}},
+            },
+            {
+                "question": "Consulte o município de código IBGE 3550308.",
+                "expected": {"function": "get_municipality_by_ibge", "arguments": {"codigo_ibge": "3550308"}},
+            },
+        ]
+        dataset = self.train.ToolCallDataset(rows, self.tokenizer, self.tools, 1024)
+        self.assertEqual(len(dataset), 3)
+        for item in dataset:
+            self.assertLessEqual(len(item["input_ids"]), 1024)

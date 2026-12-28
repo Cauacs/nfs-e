@@ -27,11 +27,31 @@ class ParserTests(unittest.TestCase):
             with self.subTest(text=text):
                 self.assertEqual(parse_tool_call(text), expected)
         self.assertIsNone(parse_tool_call('Não há ferramenta.<end_of_turn>'))
+        self.assertEqual(
+            parse_tool_call('<start_function_call>call:list_capitals{}<end_function_call>'),
+            {"function": "list_capitals", "arguments": {}},
+        )
+        self.assertEqual(
+            parse_tool_call(
+                '<start_function_call>call:rank_states{'
+                'criterio:<escape>padrao_emissao_rfb<escape>,limite:5,ordem:<escape>menor<escape>'
+                '}<end_function_call>'
+            ),
+            {
+                "function": "rank_states",
+                "arguments": {"criterio": "padrao_emissao_rfb", "limite": 5, "ordem": "menor"},
+            },
+        )
+        self.assertEqual(
+            parse_tool_call('call:f{flag:true, off:false, neg:-2, ratio:1.5, text:<escape>5<escape>}'),
+            {"function": "f", "arguments": {"flag": True, "off": False, "neg": -2, "ratio": 1.5, "text": "5"}},
+        )
 
     def test_malformed_calls(self):
         for text in ('call:f{', 'call:f{x:bad}', '<start_function_call>broken',
                      'call:f{x:<escape>a<escape>,x:<escape>b<escape>}',
-                     'call:f{x:<escape>a<escape>,}'):
+                     'call:f{x:<escape>a<escape>,}', 'call:f{x:5,}',
+                     'call:f{x:trueish}', 'call:f{x:12abc}'):
             with self.subTest(text=text), self.assertRaises(ValueError):
                 parse_tool_call(text)
 
@@ -39,25 +59,179 @@ class ParserTests(unittest.TestCase):
 class DataTests(unittest.TestCase):
     def setUp(self):
         self.df = pd.DataFrame([
-            {"municipio": "Franca", "uf": "SP", "emissor_nacional": "sim"},
-            {"municipio": "Campinas", "uf": "SP", "emissor_nacional": "nao"},
-            {"municipio": "Outra", "uf": "SP", "emissor_nacional": None},
-            {"municipio": "Rio", "uf": "RJ", "emissor_nacional": "sim"},
+            {
+                "codigo_ibge": 3516200, "municipio": "Franca", "uf": "SP", "regiao": "Sudeste",
+                "capital": "nao", "encontrado_na_api": "sim", "emissor_nacional": "sim",
+                "ambiente_nacional": "sim", "padrao_emissao_rfb": "sim", "aderente_man": "nao",
+                "permite_aproveitamento_creditos": "sim", "data_consulta": "2026-11-20",
+            },
+            {
+                "codigo_ibge": 3509502, "municipio": "Campinas", "uf": "SP", "regiao": "Sudeste",
+                "capital": "nao", "encontrado_na_api": "sim", "emissor_nacional": "nao",
+                "ambiente_nacional": "sim", "padrao_emissao_rfb": "sim", "aderente_man": "sim",
+                "permite_aproveitamento_creditos": "sim", "data_consulta": "2026-11-20",
+            },
+            {
+                "codigo_ibge": 3550308, "municipio": "São Paulo", "uf": "SP", "regiao": "Sudeste",
+                "capital": "sim", "encontrado_na_api": "nao", "emissor_nacional": None,
+                "ambiente_nacional": None, "padrao_emissao_rfb": None, "aderente_man": None,
+                "permite_aproveitamento_creditos": None, "data_consulta": "2026-11-20",
+            },
+            {
+                "codigo_ibge": 3304557, "municipio": "Rio", "uf": "RJ", "regiao": "Sudeste",
+                "capital": "sim", "encontrado_na_api": "sim", "emissor_nacional": "sim",
+                "ambiente_nacional": "sim", "padrao_emissao_rfb": "nao", "aderente_man": "sim",
+                "permite_aproveitamento_creditos": "sim", "data_consulta": "2026-11-20",
+            },
         ])
         self.lookup = LookupTools(self.df)
 
     def test_lookups(self):
-        self.assertEqual(self.lookup.get_municipality_info(' franca ', ' sp ')[0]['municipio'], 'Franca')
+        franca = self.lookup.get_municipality_info(' franca ', ' sp ')
+        self.assertEqual(len(franca), 1)
+        self.assertEqual(franca[0]['municipio'], 'Franca')
+        self.assertEqual(len(franca[0]), 12)
+        self.assertEqual(franca[0]['codigo_ibge'], 3516200)
+        self.assertEqual(franca[0]['padrao_emissao_rfb'], 'sim')
+        self.assertEqual(franca[0]['aderente_man'], 'nao')
+        # Missing CSV fields are sanitized to None rather than NaN.
+        sp_capital = self.lookup.get_municipality_info('Sao Paulo', 'SP')[0]
+        self.assertIsNone(sp_capital['emissor_nacional'])
+        self.assertIsNone(sp_capital['padrao_emissao_rfb'])
         self.assertEqual(self.lookup.get_municipality_info('missing', 'SP'), [])
-        self.assertEqual(self.lookup.list_municipalities('SP', ' SIM '), ['Franca'])
+
+        self.assertEqual(self.lookup.list_municipalities('SP'), ['Franca'])
+        self.assertEqual(self.lookup.list_municipalities('SP', 'emissor_nacional', ' SIM '), ['Franca'])
+        self.assertEqual(self.lookup.list_municipalities('SP', 'padrao_emissao_rfb', 'sim'), ['Franca', 'Campinas'])
+        self.assertEqual(self.lookup.list_municipalities('SP', 'aderente_man', 'sim'), ['Campinas'])
+        self.assertEqual(self.lookup.list_municipalities('SP', 'encontrado_na_api', 'nao'), ['São Paulo'])
+        self.assertEqual(self.lookup.list_municipalities('SP', 'invalid_col', 'sim'), [])
+        self.assertEqual(self.lookup.list_municipalities('SP', 'emissor_nacional', 'maybe'), [])
+
         self.assertEqual(self.lookup.get_state_statistics('SP'), {
-            'uf': 'SP', 'total_municipalities': 3, 'adopted': 1,
-            'not_adopted': 1, 'unknown': 1, 'adoption_rate': 33.33,
+            'uf': 'SP', 'regiao': 'Sudeste', 'total_municipalities': 3,
+            'adopted': 1, 'not_adopted': 1, 'unknown': 1, 'adoption_rate': 33.33,
+            'padrao_emissao_rfb': {'sim': 2, 'nao': 0, 'unknown': 1, 'rate': 66.67},
+            'aderente_man': {'sim': 1, 'nao': 1, 'unknown': 1, 'rate': 33.33},
         })
         self.assertIn('error', self.lookup.get_state_statistics('XX'))
         self.assertEqual(set(self.lookup.registry), {
-            'get_municipality_info', 'get_state_statistics', 'list_municipalities',
+            'get_municipality_info',
+            'get_municipality_by_ibge',
+            'search_municipality',
+            'get_state_statistics',
+            'get_region_statistics',
+            'list_municipalities',
+            'rank_states',
+            'list_capitals',
         })
+
+    def test_v2_ibge_search_region_ranking_and_capitals(self):
+        df = pd.DataFrame([
+            {
+                "codigo_ibge": 4300604, "municipio": "Alvorada", "uf": "RS", "regiao": "Sul",
+                "capital": "nao", "encontrado_na_api": "sim", "emissor_nacional": "sim",
+                "ambiente_nacional": "sim", "padrao_emissao_rfb": "sim", "aderente_man": "sim",
+                "permite_aproveitamento_creditos": "sim", "data_consulta": "2026-11-20",
+            },
+            {
+                "codigo_ibge": 4314902, "municipio": "Porto Alegre", "uf": "RS", "regiao": "Sul",
+                "capital": "sim", "encontrado_na_api": "sim", "emissor_nacional": "nao",
+                "ambiente_nacional": "sim", "padrao_emissao_rfb": "sim", "aderente_man": "nao",
+                "permite_aproveitamento_creditos": "sim", "data_consulta": "2026-11-20",
+            },
+            {
+                "codigo_ibge": 1700707, "municipio": "Alvorada", "uf": "TO", "regiao": "Norte",
+                "capital": "nao", "encontrado_na_api": "sim", "emissor_nacional": "nao",
+                "ambiente_nacional": "sim", "padrao_emissao_rfb": "nao", "aderente_man": "nao",
+                "permite_aproveitamento_creditos": "sim", "data_consulta": "2026-11-20",
+            },
+            {
+                "codigo_ibge": 1721000, "municipio": "Palmas", "uf": "TO", "regiao": "Norte",
+                "capital": "sim", "encontrado_na_api": "sim", "emissor_nacional": "nao",
+                "ambiente_nacional": "sim", "padrao_emissao_rfb": "nao", "aderente_man": "sim",
+                "permite_aproveitamento_creditos": "sim", "data_consulta": "2026-11-20",
+            },
+            {
+                "codigo_ibge": 5300108, "municipio": "Brasília", "uf": "DF", "regiao": "Centro-Oeste",
+                "capital": "sim", "encontrado_na_api": "sim", "emissor_nacional": "sim",
+                "ambiente_nacional": "sim", "padrao_emissao_rfb": "nao", "aderente_man": "nao",
+                "permite_aproveitamento_creditos": "sim", "data_consulta": "2026-11-20",
+            },
+        ])
+        lookup = LookupTools(df)
+
+        # IBGE lookup
+        self.assertEqual(lookup.get_municipality_by_ibge(' 5300108 ')[0]['municipio'], 'Brasília')
+        self.assertEqual(lookup.get_municipality_by_ibge(4314902)[0]['uf'], 'RS')
+        self.assertEqual(lookup.get_municipality_by_ibge('9999999'), [])
+        self.assertEqual(lookup.get_municipality_by_ibge(''), [])
+
+        # Multi-state search without UF
+        alvoradas = lookup.search_municipality(' alvorada ')
+        self.assertEqual([r['uf'] for r in alvoradas], ['RS', 'TO'])
+        self.assertEqual(lookup.search_municipality('Brasilia')[0]['uf'], 'DF')
+        self.assertEqual(lookup.search_municipality('Inexistente'), [])
+
+        # Regional and national statistics
+        sul = lookup.get_region_statistics('sul')
+        self.assertEqual(sul['regiao'], 'Sul')
+        self.assertEqual(sul['states'], ['RS'])
+        self.assertEqual(sul['total_states'], 1)
+        self.assertEqual(sul['total_municipalities'], 2)
+        self.assertEqual(sul['adoption_rate'], 50.0)
+        self.assertEqual(sul['padrao_emissao_rfb']['rate'], 100.0)
+        self.assertEqual(lookup.get_region_statistics('centro oeste')['regiao'], 'Centro-Oeste')
+        brasil = lookup.get_region_statistics()
+        self.assertEqual(brasil, lookup.get_region_statistics('Brasil'))
+        self.assertEqual(brasil['total_states'], 3)
+        self.assertEqual(brasil['total_municipalities'], 5)
+        self.assertEqual(brasil['adopted'], 2)
+        self.assertIn('error', lookup.get_region_statistics('Atlantida'))
+
+        # State rankings
+        top = lookup.rank_states(criterio='emissor_nacional', ordem='maior', limite=2)
+        self.assertEqual([(r['rank'], r['uf'], r['rate']) for r in top], [(1, 'DF', 100.0), (2, 'RS', 50.0)])
+        bottom = lookup.rank_states(criterio='emissor_nacional', ordem='menor', limite=2)
+        self.assertEqual([(r['rank'], r['uf'], r['rate']) for r in bottom], [(1, 'TO', 0.0), (2, 'RS', 50.0)])
+        rfb_top = lookup.rank_states(criterio='padrao_emissao_rfb', ordem='maior', limite=1)
+        self.assertEqual(rfb_top[0]['uf'], 'RS')
+        self.assertEqual(rfb_top[0]['rate'], 100.0)
+        filtered = lookup.rank_states(criterio='emissor_nacional', ordem='maior', limite=5, regiao='Norte')
+        self.assertEqual([r['uf'] for r in filtered], ['TO'])
+        self.assertEqual(lookup.rank_states(limite=0), [])
+        self.assertEqual(lookup.rank_states(criterio='invalid'), [])
+        self.assertEqual(lookup.rank_states(ordem='invalid'), [])
+        self.assertEqual(lookup.rank_states(regiao='Invalid'), [])
+
+        # Capitals
+        all_caps = lookup.list_capitals()
+        self.assertEqual([r['uf'] for r in all_caps], ['DF', 'RS', 'TO'])
+        self.assertEqual([r['uf'] for r in lookup.list_capitals(regiao='Centro-Oeste')], ['DF'])
+        self.assertEqual(
+            [r['uf'] for r in lookup.list_capitals(criterio='emissor_nacional', valor='sim')], ['DF']
+        )
+        self.assertEqual([r['uf'] for r in lookup.list_capitals(criterio='padrao_emissao_rfb')], ['RS'])
+        self.assertEqual([r['uf'] for r in lookup.list_capitals(valor='nao')], ['RS', 'TO'])
+        self.assertEqual(lookup.list_capitals(regiao='Invalid'), [])
+        self.assertEqual(lookup.list_capitals(criterio='invalid'), [])
+
+    def test_v2_tools_on_real_csv(self):
+        csv_path = Path(__file__).resolve().parents[1] / 'resources/nfse_emissor_nacional_municipios_2026-11-20.csv'
+        if not csv_path.is_file():
+            self.skipTest('real CSV not present')
+        lookup = LookupTools(load_data(csv_path))
+        sp = lookup.get_municipality_by_ibge('3550308')
+        self.assertEqual(len(sp), 1)
+        self.assertEqual(len(sp[0]), 12)
+        self.assertEqual(sp[0]['municipio'], 'São Paulo')
+        self.assertEqual(len(lookup.search_municipality('Alto Alegre')), 3)
+        brasil = lookup.get_region_statistics('Brasil')
+        self.assertEqual(brasil['total_municipalities'], 5570)
+        self.assertEqual(brasil['total_states'], 27)
+        self.assertEqual(len(lookup.list_capitals()), 27)
+        top3 = lookup.rank_states(criterio='emissor_nacional', ordem='maior', limite=3)
+        self.assertEqual([r['uf'] for r in top3], ['DF', 'SC', 'MS'])
 
     def test_municipality_lookup_normalizes_accents_and_whitespace(self):
         df = pd.DataFrame([
