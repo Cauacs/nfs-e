@@ -125,6 +125,36 @@ class DataTests(unittest.TestCase):
         self.assertEqual(summary['overall_exact_match_rate'], 0.1667)
         self.assertEqual(summarize([])['overall_count'], 0)
 
+    def test_db_hit_and_refusal_metrics(self):
+        city = {'question': 'q', 'task': 'city', 'expected': {
+            'function': 'get_municipality_info', 'arguments': {'municipio': 'Franca', 'uf': 'SP'},
+        }}
+        oos = {'question': 'q', 'task': 'out_of_scope', 'expected': None}
+        examples = [city] * 4 + [oos] * 3
+        outputs = iter([
+            'call:get_municipality_info{municipio:<escape>Franca<escape>, uf:<escape>SP<escape>}',
+            'call:get_municipality_info{municipio:<escape>Fran ca<escape>, uf:<escape>SP<escape>}',
+            'call:get_state_statistics{uf:<escape>XX<escape>}',
+            'Não sei.',
+            'Não há ferramenta.',
+            'call:broken{',
+            'call:get_state_statistics{uf:<escape>SP<escape>}',
+        ])
+        results = evaluate(examples, lambda _: next(outputs), self.lookup.registry)
+        self.assertEqual([r['executable'] for r in results], [True, True, True, False, False, False, True])
+        self.assertEqual([r['db_hit'] for r in results], [True, False, False, False, False, False, True])
+        self.assertEqual([r['refused'] for r in results], [False, False, False, True, True, False, False])
+        summary = summarize(results)
+        city_metrics = summary['by_task']['city']
+        self.assertEqual(city_metrics['executable_rate'], 0.75)
+        self.assertEqual(city_metrics['db_hit_rate'], 0.25)
+        self.assertEqual(city_metrics['empty_result_rate'], 0.6667)
+        self.assertIsNone(summary['by_task']['out_of_scope']['db_hit_rate'])
+        self.assertEqual(summary['overall_db_hit_rate'], 0.25)
+        self.assertEqual(summary['refusal_precision'], 0.5)
+        self.assertEqual(summary['refusal_recall'], 0.3333)
+        self.assertIsNone(summarize([])['refusal_precision'])
+
     def test_batched_evaluation_preserves_order_and_partial_batch(self):
         examples = [{'question': uf, 'task': 'statistics', 'expected': {
             'function': 'get_state_statistics', 'arguments': {'uf': uf},
