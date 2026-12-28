@@ -59,6 +59,38 @@ class DataTests(unittest.TestCase):
             'get_municipality_info', 'get_state_statistics', 'list_municipalities',
         })
 
+    def test_municipality_lookup_normalizes_accents_and_whitespace(self):
+        df = pd.DataFrame([
+            {"municipio": "São José dos Campos", "uf": "SP", "emissor_nacional": "sim"},
+            {"municipio": "Ribeirão Preto", "uf": "SP", "emissor_nacional": "nao"},
+            {"municipio": "Pará", "uf": "MG", "emissor_nacional": "sim"},
+            {"municipio": "Para", "uf": "MG", "emissor_nacional": "nao"},
+        ])
+        lookup = LookupTools(df)
+        for query in ('Sao Jose dos Campos', '  são   josé dos\tcampos ', 'SAO JOSE DOS CAMPOS',
+                      'Sa\u0303o Jose\u0301 dos Campos'):  # decomposed (NFD) input
+            with self.subTest(query=query):
+                rows = lookup.get_municipality_info(query, 'sp')
+                self.assertEqual([r['municipio'] for r in rows], ['São José dos Campos'])
+        self.assertEqual(lookup.get_municipality_info('Ribeirao  Preto', 'SP')[0]['municipio'],
+                         'Ribeirão Preto')
+        # An exact (accent-aware) match wins over accent-folded collisions.
+        self.assertEqual([r['municipio'] for r in lookup.get_municipality_info('Pará', 'MG')], ['Pará'])
+        self.assertEqual([r['municipio'] for r in lookup.get_municipality_info('para', 'MG')], ['Para'])
+        self.assertEqual(lookup.get_municipality_info('Sao Jose', 'SP'), [])
+        self.assertEqual(lookup.get_municipality_info('Ribeirao Preto', 'MG'), [])
+
+    def test_exact_match_stays_strict_with_lenient_lookup(self):
+        lookup = LookupTools(pd.DataFrame([
+            {"municipio": "São Paulo", "uf": "SP", "emissor_nacional": "sim"},
+        ]))
+        example = {'question': 'q', 'task': 'city', 'expected': {
+            'function': 'get_municipality_info', 'arguments': {'municipio': 'São Paulo', 'uf': 'SP'}}}
+        raw = 'call:get_municipality_info{municipio:<escape>Sao Paulo<escape>, uf:<escape>SP<escape>}'
+        [result] = evaluate([example], lambda _: raw, lookup.registry)
+        self.assertTrue(result['db_hit'])
+        self.assertFalse(result['exact_match'])
+
     def test_deterministic_split_and_jsonl(self):
         test, validation, train, manifest = build_examples(self.df)
         self.assertEqual((test, validation, train, manifest), build_examples(self.df))

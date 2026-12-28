@@ -1,6 +1,20 @@
 """Data-bound lookup tools; signatures and docstrings are used as model schemas."""
 
+import unicodedata
+
 import pandas as pd
+
+
+def collapse_name(text: str) -> str:
+    """Fold case and collapse/trim whitespace, keeping diacritics intact."""
+    return " ".join(unicodedata.normalize("NFC", str(text)).split()).casefold()
+
+
+def normalize_name(text: str) -> str:
+    """Like :func:`collapse_name`, but also strips diacritics via NFD decomposition."""
+    decomposed = unicodedata.normalize("NFD", str(text))
+    stripped = "".join(ch for ch in decomposed if not unicodedata.combining(ch))
+    return collapse_name(stripped)
 
 
 class LookupTools:
@@ -22,8 +36,15 @@ class LookupTools:
             municipio: Name of one city or municipality, for example Campinas.
             uf: Two-letter Brazilian state abbreviation, for example SP.
         """
+        # Strict match first (case/whitespace only) so accent-distinct names never
+        # collide; fall back to accent-insensitive matching to recover drift such as
+        # "Sao  Paulo" -> "São Paulo". Evaluation exact-match scores the parsed call
+        # arguments, not this lookup, so it stays strict regardless.
         state = self.state_rows(uf)
-        matches = state[state["municipio"].str.strip().str.casefold() == municipio.strip().casefold()]
+        names = state["municipio"].astype(str)
+        matches = state[names.map(collapse_name) == collapse_name(municipio)]
+        if matches.empty:
+            matches = state[names.map(normalize_name) == normalize_name(municipio)]
         return matches.to_dict(orient="records")
 
     def get_state_statistics(self, uf: str) -> dict:
