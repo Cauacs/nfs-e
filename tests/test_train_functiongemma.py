@@ -4,6 +4,7 @@ import importlib.util
 import json
 from pathlib import Path
 import sys
+import tempfile
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
@@ -110,3 +111,55 @@ class ToolCallDatasetTests(unittest.TestCase):
     def test_rejects_overlength_example_instead_of_truncating_call(self):
         with self.assertRaisesRegex(ValueError, r"Example 1 is longer than --max-length=8"):
             self.train.ToolCallDataset(self.rows, self.tokenizer, self.tools, 8)
+
+    def test_patch_chat_template_is_idempotent_and_persists_on_save(self):
+        from transformers import AutoTokenizer
+
+        fresh = AutoTokenizer.from_pretrained(CHECKPOINT, fix_mistral_regex=False)
+        self.assertTrue(self.train.patch_functiongemma_chat_template(fresh))
+        self.assertFalse(self.train.patch_functiongemma_chat_template(fresh))
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            fresh.save_pretrained(tmpdir)
+            reloaded = AutoTokenizer.from_pretrained(tmpdir, fix_mistral_regex=False)
+
+        self.assertFalse(self.train.patch_functiongemma_chat_template(reloaded))
+        for args, expected_args in (({"municipio": "São Paulo", "uf": "SP"},
+                                     "municipio:<escape>São Paulo<escape>,uf:<escape>SP<escape>"),
+                                    (None, "")):
+            function = {"name": "get_municipality_info"}
+            if args is not None:
+                function["arguments"] = args
+            messages = [
+                {"role": "developer", "content": self.train.PT_BR_PROMPT},
+                {"role": "user", "content": "São Paulo, SP emite NFS-e?"},
+                {"role": "assistant", "tool_calls": [{"type": "function", "function": function}]},
+            ]
+            prompt = reloaded.apply_chat_template(
+                messages[:2], tools=self.tools, add_generation_prompt=True, tokenize=False,
+            )
+            full_text = reloaded.apply_chat_template(
+                messages, tools=self.tools, add_generation_prompt=False, tokenize=False,
+            )
+            self.assertEqual(
+                full_text.removeprefix(prompt),
+                f"<start_function_call>call:get_municipality_info{{{expected_args}}}"
+                "<end_function_call><start_function_response>",
+            )
+
+    def test_rejects_duplicated_closing_tag_if_unpatched(self):
+        class BrokenTokenizer:
+            chat_template = None
+
+            def apply_chat_template(self, messages, tools=None, add_generation_prompt=False, tokenize=False):
+                if add_generation_prompt:
+                    return "<bos><start_of_turn>model\n"
+                return (
+                    "<bos><start_of_turn>model\n"
+                    "<start_function_call>call:get_municipality_info"
+                    "{municipio:<escape>São Paulo<escape>,uf:<escape>SP<escape>}"
+                    "}<end_function_call>}<end_function_call><start_function_response>"
+                )
+
+        with self.assertRaisesRegex(ValueError, r"unexpected rendered tool-call target"):
+            self.train.ToolCallDataset(self.rows, BrokenTokenizer(), self.tools, 1024)

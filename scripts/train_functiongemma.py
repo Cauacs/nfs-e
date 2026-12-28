@@ -13,6 +13,7 @@ import argparse
 import json
 import os
 from pathlib import Path
+import re
 import sys
 
 import torch
@@ -30,9 +31,31 @@ for root in (SCRIPT_DIR, SCRIPT_DIR.parent):
         break
 
 from nfse.inference import PT_BR_PROMPT
+from nfse.parsing import parse_tool_call
 from nfse.peft_compat import skip_torchao_dispatch
 from nfse.resources import load_data
 from nfse.tools import LookupTools
+
+# Google's FunctionGemma 270M v1 chat_template.jinja emits `}<end_function_call>`
+# both inside `{%- if 'arguments' in function -%}` and again immediately after
+# `{%- endif -%}`. Remove the redundant inner closer while preserving the outer one.
+_DUPLICATE_CALL_CLOSER_RE = re.compile(
+    r"([ \t]*\{\{-\s*'\}<end_function_call>'\s*-\}\}\r?\n)"
+    r"([ \t]*\{%-?\s*endif\s*-?%\}\r?\n)"
+    r"([ \t]*\{\{-\s*'\}<end_function_call>'\s*-\}\})"
+)
+
+
+def patch_functiongemma_chat_template(tokenizer) -> bool:
+    """Fix the upstream duplicate `}<end_function_call>` in FunctionGemma's chat template."""
+    template = getattr(tokenizer, "chat_template", None)
+    if not isinstance(template, str):
+        return False
+    fixed, count = _DUPLICATE_CALL_CLOSER_RE.subn(r"\2\3", template, count=1)
+    if count:
+        tokenizer.chat_template = fixed
+        return True
+    return False
 
 
 def read_jsonl(path: Path) -> list[dict]:
@@ -51,6 +74,7 @@ def read_jsonl(path: Path) -> list[dict]:
 
 class ToolCallDataset(Dataset):
     def __init__(self, rows, tokenizer, tools, max_length: int):
+        patch_functiongemma_chat_template(tokenizer)
         self.items = []
         for index, row in enumerate(rows, 1):
             expected = row["expected"]
@@ -71,10 +95,16 @@ class ToolCallDataset(Dataset):
                 messages, tools=tools, add_generation_prompt=False, tokenize=False,
             )
             target = full_text.removeprefix(prompt)
-            if target == full_text or not target.startswith("<start_function_call>"):
+            if (
+                target == full_text
+                or not target.startswith("<start_function_call>")
+                or not target.endswith("}<end_function_call><start_function_response>")
+                or target.count("<end_function_call>") != 1
+                or parse_tool_call(target) != expected
+            ):
                 raise ValueError(
-                    f"Example {index}: expected the rendered generation prompt followed "
-                    "by <start_function_call>. Check the FunctionGemma chat template."
+                    f"Example {index}: unexpected rendered tool-call target {target!r}. "
+                    "Check the FunctionGemma chat template."
                 )
             # The template emits its own BOS. The target starts with a special
             # token, so encoding it separately preserves the call boundary.
@@ -165,8 +195,11 @@ def main():
     # Transformers' Mistral regex patch is incompatible with this Gemma tokenizer;
     # keep the tokenizer.json pre-tokenizer rather than applying that patch.
     tokenizer = AutoTokenizer.from_pretrained(args.model_path, fix_mistral_regex=False)
+    patched_template = patch_functiongemma_chat_template(tokenizer)
     if is_main:
         print(f"Transformers {transformers.__version__}; tokenizer: {type(tokenizer).__name__}", flush=True)
+        if patched_template:
+            print("Patched duplicate }<end_function_call> in FunctionGemma chat template.", flush=True)
         print(f"Processes: {world_size}; visible CUDA devices: {cuda_devices}; "
               f"microbatch per device: {args.batch_size}; gradient accumulation: {accumulation}; "
               f"effective batch: {microbatch * accumulation}", flush=True)
